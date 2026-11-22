@@ -1080,17 +1080,31 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(guard.pendingStopLossId(), 0);
 
         // Long after the timeout would have fired: the Cron tick finds no
-        // latch to re-arm and just buys.
+        // latch to re-arm (the result already cleared it, so the stop-loss
+        // must NOT re-fire). With the price still below the band it does
+        // not buy back in either (DCA band gate, stage-3 optimisation —
+        // this assertion replaces the pre-gate "tick just buys" behaviour,
+        // which whipsawed: buy at $85, next price event stops it out
+        // again; observed live on the first stage-3 deployment).
         vm.roll(1000 + guard.REARM_TIMEOUT_BLOCKS() + 1);
         IReactive.LogRecord memory log = cronLog();
         vm.recordLogs();
         vm.prank(SYSTEM);
         guard.react(log);
 
+        assertEq(countActions(), 0); // no re-armed stop-loss, no DCA
+        assertEq(system.callbackRequests(), 1); // the original stop-loss only
+        assertFalse(guard.stopLossLatched());
+
+        // Once the price returns inside the band, DCA resumes as usual.
+        vm.prank(SYSTEM);
+        guard.react(priceLog(100_00000000));
+        vm.recordLogs();
+        vm.prank(SYSTEM);
+        guard.react(log);
         assertEq(countActions(), 1); // the DCA request only
         assertDcaPayload(2);
         assertEq(system.callbackRequests(), 2); // stop-loss + DCA
-        assertFalse(guard.stopLossLatched());
     }
 
     /// @notice The re-arm is bounded to one attempt per Cron tick: a second
@@ -1166,5 +1180,29 @@ contract PiggyGuardReactiveTest is Test {
         vm.prank(SYSTEM);
         guard.react(priceLog(85_00000000)); // crosses the stop-loss
         assertEq(system.callbackRequests(), 1); // protection still fires
+    }
+
+    // ---- DCA band gate (stage-3 optimisation) ----
+
+    function testDcaSkippedWhilePriceBelowBandAfterLatchClears() public {
+        guard.setVault(VAULT);
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85_00000000)); // stop-loss requested (id 1)
+        assertEq(system.callbackRequests(), 1);
+
+        vm.prank(SYSTEM);
+        guard.react(stopLossExecutedLog(1, 85_00000000, 2_00000000, 170_00000000));
+        assertFalse(guard.stopLossLatched()); // latch cleared, price still $85
+
+        IReactive.LogRecord memory log = cronLog();
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 1); // tick must NOT buy back in
+
+        vm.prank(SYSTEM);
+        guard.react(priceLog(100_00000000)); // price back inside the band
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 2); // DCA resumes
     }
 }

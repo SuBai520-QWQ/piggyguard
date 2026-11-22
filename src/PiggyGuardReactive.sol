@@ -401,7 +401,7 @@ contract PiggyGuardReactive is AbstractReactive {
                 && log_.topic0 == cronTopic
         ) {
             _rearmStaleLatches();
-            if (dcaEnabled && !stopLossLatched && !takeProfitLatched) {
+            if (dcaEnabled && !stopLossLatched && !takeProfitLatched && _lastPriceInBand()) {
                 _requestDcaUnlessInDebt();
             }
             return;
@@ -579,6 +579,20 @@ contract PiggyGuardReactive is AbstractReactive {
             emit ActionRequested("takeProfit", actionId, price_, block.timestamp);
         }
         return sent;
+    }
+
+    /// @dev DCA band gate (stage-3 optimisation): ticks only buy while the
+    ///      last observed price sits inside the (stopLoss, takeProfit)
+    ///      band. Without it, a tick landing after a stop-loss result event
+    ///      cleared the latch — but before the next price update — would
+    ///      buy straight back into a fallen price, and the next price
+    ///      event would stop it out again: churn that only burns reserves
+    ///      (observed live on the first stage-3 deployment). Zero means no
+    ///      price seen yet (fresh deploy): ticks pass, as before, until
+    ///      the first PriceUpdated arrives.
+    function _lastPriceInBand() internal view returns (bool) {
+        return lastObservedPrice == 0
+            || (lastObservedPrice > stopLoss && lastObservedPrice < takeProfit);
     }
 
     /// @dev Reserve guard for DCA (stage-3 optimisation): DCA is the
