@@ -56,7 +56,7 @@ contract Demo is Script {
         // reserve so a drained reserve is visible BEFORE the run instead of
         // silently eating the first callback (plan R4). Warning only — a
         // failed read or a low reserve never blocks the demo.
-        try PiggyGuardCallback(expectedCallback).proxyReserves() returns (uint256 reserve) {
+        try PiggyGuardCallback(payable(expectedCallback)).proxyReserves() returns (uint256 reserve) {
             console.log("callback proxy reserve (wei):", reserve);
             if (reserve < 0.002 ether) {
                 console.log("WARNING: callback proxy reserve below 0.002 ETH - top up before recording");
