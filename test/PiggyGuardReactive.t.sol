@@ -1116,4 +1116,55 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(system.callbackRequests(), 2);
         assertEq(guard.pendingStopLossId(), 2);
     }
+
+    // ---- reserve debt guard on DCA (stage-3 optimisation) ----
+
+    bytes32 constant RESERVE_SKIP_TOPIC = keccak256("DcaSkippedReserveDebt(uint256)");
+
+    function countReserveSkips() internal returns (uint256) {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 n = 0;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics.length > 0 && logs[i].topics[0] == RESERVE_SKIP_TOPIC) n++;
+        }
+        return n;
+    }
+
+    function testDcaSkippedWhileInDebt() public {
+        system.setDebt(1);
+        IReactive.LogRecord memory log = cronLog();
+        vm.recordLogs();
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 0); // no DCA request while in debt
+        assertEq(guard.actionCounter(), 0);
+        assertEq(countReserveSkips(), 1); // reported once
+
+        vm.recordLogs();
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 0);
+        assertEq(countReserveSkips(), 0); // same debt value: no repeat report
+    }
+
+    function testDcaResumesWhenDebtClears() public {
+        IReactive.LogRecord memory log = cronLog();
+        system.setDebt(5);
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 0);
+
+        system.setDebt(0);
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 1); // DCA flows again
+        assertEq(guard.lastReportedDebt(), 0);
+    }
+
+    function testStopLossNotGatedByDebt() public {
+        system.setDebt(1);
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85_00000000)); // crosses the stop-loss
+        assertEq(system.callbackRequests(), 1); // protection still fires
+    }
 }

@@ -80,8 +80,14 @@ contract MockSystem {
 
     function requestCallback(ISystemContract.CallbackVersion, bytes memory) external {}
 
-    function debt(address) external pure returns (uint256) {
-        return 0;
+    uint256 public mockDebt;
+
+    function setDebt(uint256 debt_) external {
+        mockDebt = debt_;
+    }
+
+    function debt(address) external view returns (uint256) {
+        return mockDebt;
     }
 
     receive() external payable {}

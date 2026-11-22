@@ -132,6 +132,7 @@ contract PiggyGuardReactive is AbstractReactive {
     event ThresholdsUpdated(uint256 stopLoss, uint256 takeProfit);
     event DcaToggled(bool enabled);
     event DcaUnsubscribeFailed(bytes reason);
+    event DcaSkippedReserveDebt(uint256 debt);
     event LatchesReset();
     /// @notice A vault result event confirmed (or closed) a pending action
     ///         and released its latch (fix-05, layer 1).
@@ -193,6 +194,10 @@ contract PiggyGuardReactive is AbstractReactive {
     /// @notice Id handed to the next callback. Shared by all three actions so
     ///         the vault can reject duplicates and out-of-order deliveries.
     uint256 public actionCounter;
+    /// @notice Last system-debt value reported via DcaSkippedReserveDebt;
+    ///         the event fires only when this value changes, so a long debt
+    ///         episode does not emit once per Cron tick.
+    uint256 public lastReportedDebt;
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner(msg.sender);
@@ -397,7 +402,7 @@ contract PiggyGuardReactive is AbstractReactive {
         ) {
             _rearmStaleLatches();
             if (dcaEnabled && !stopLossLatched && !takeProfitLatched) {
-                _requestDca();
+                _requestDcaUnlessInDebt();
             }
             return;
         }
@@ -574,6 +579,30 @@ contract PiggyGuardReactive is AbstractReactive {
             emit ActionRequested("takeProfit", actionId, price_, block.timestamp);
         }
         return sent;
+    }
+
+    /// @dev Reserve guard for DCA (stage-3 optimisation): DCA is the
+    ///      lowest-priority strategy. Once this contract is in debt at the
+    ///      system contract, the network throttles delivery anyway and every
+    ///      further DCA request only deepens the debt, so ticks are skipped
+    ///      until the debt clears. Stop-loss / take-profit requests are NOT
+    ///      gated — protection first; they are rare and price-driven. The
+    ///      skip event fires only when the debt value changes. A failing
+    ///      debt() read is treated as "no debt": react() must never revert.
+    function _requestDcaUnlessInDebt() internal {
+        uint256 currentDebt;
+        try SYSTEM.debt(address(this)) returns (uint256 d) {
+            currentDebt = d;
+        } catch {
+            currentDebt = 0;
+        }
+        if (currentDebt != lastReportedDebt) {
+            lastReportedDebt = currentDebt;
+            if (currentDebt > 0) emit DcaSkippedReserveDebt(currentDebt);
+        }
+        if (currentDebt == 0) {
+            _requestDca();
+        }
     }
 
     /// @notice Request a DCA callback. The vault reads the price from the

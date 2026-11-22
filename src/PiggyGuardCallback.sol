@@ -5,6 +5,14 @@ import { IPayable } from "@reactive/src/interfaces/IPayable.sol";
 import { AbstractCallback } from "@reactive/src/base/AbstractCallback.sol";
 import { PiggyVault } from "./PiggyVault.sol";
 
+/// @notice Minimal view of the callback proxy's reserve ledger. The lib's
+///         IPayable exposes debt() only; the deployed proxy also exposes
+///         reserves(address) (verified live on Base Sepolia), declared here
+///         the same way script/Deploy.s.sol declares its minimal proxy view.
+interface ICallbackProxyReserves {
+    function reserves(address contract_) external view returns (uint256);
+}
+
 /// @title PiggyGuardCallback — destination-chain callback receiver (Base Sepolia).
 /// @notice The contract the Reactive network calls back into. Authentication is
 ///         the Omni double guard (inherited from AbstractCallback):
@@ -77,5 +85,19 @@ contract PiggyGuardCallback is AbstractCallback {
     {
         emit ActionReceived("dca", sender, vault.priceFeed().latestPrice(), actionId);
         vault.executeDCA(actionId);
+    }
+
+    /// @notice Reserve this contract currently holds at the callback proxy;
+    ///         delivery is billed against it (plan R4). One-call preflight
+    ///         for monitors and the demo script, so a drained reserve is
+    ///         visible before it silently eats a callback.
+    function proxyReserves() external view returns (uint256) {
+        return ICallbackProxyReserves(address(_SERVICE_PROVIDER)).reserves(address(this));
+    }
+
+    /// @notice Outstanding delivery debt at the callback proxy; nonzero
+    ///         means deliveries are throttled until the debt is settled.
+    function proxyDebt() external view returns (uint256) {
+        return _SERVICE_PROVIDER.debt(address(this));
     }
 }

@@ -4,6 +4,7 @@ pragma solidity ^0.8.29;
 import { Script, console } from "forge-std/Script.sol";
 import { MockPriceFeed } from "../src/MockPriceFeed.sol";
 import { PiggyVault } from "../src/PiggyVault.sol";
+import { PiggyGuardCallback } from "../src/PiggyGuardCallback.sol";
 
 /// @title PiggyGuard demo seed (Base Sepolia).
 /// @notice Funds a freshly wired vault with the README's typical parameters and
@@ -50,6 +51,19 @@ contract Demo is Script {
             demoPrice >= 1e8,
             "DEMO_PRICE must be >= 1e8 (8-decimal fixed point: 1e8 == $1.00)"
         );
+
+        // Preflight (stage-3 optimisation): surface the callback proxy
+        // reserve so a drained reserve is visible BEFORE the run instead of
+        // silently eating the first callback (plan R4). Warning only — a
+        // failed read or a low reserve never blocks the demo.
+        try PiggyGuardCallback(expectedCallback).proxyReserves() returns (uint256 reserve) {
+            console.log("callback proxy reserve (wei):", reserve);
+            if (reserve < 0.002 ether) {
+                console.log("WARNING: callback proxy reserve below 0.002 ETH - top up before recording");
+            }
+        } catch {
+            console.log("callback proxy reserve: unreadable (skipped)");
+        }
 
         console.log("== PiggyGuard demo seed (Base Sepolia) ==");
         console.log("MockPriceFeed:", feedAddr);

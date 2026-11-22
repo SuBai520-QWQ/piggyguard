@@ -122,4 +122,15 @@ contract PiggyGuardCallbackTest is Test {
         vm.expectRevert(PiggyGuardCallback.ZeroAddress.selector);
         new PiggyGuardCallback(IPayable(payable(PROXY)), REACTIVE, address(0));
     }
+
+    // ---- reserve visibility (stage-3 optimisation) ----
+
+    function testProxyReservesAndDebtPassThrough() public {
+        vm.mockCall(
+            PROXY, abi.encodeWithSignature("reserves(address)", address(callback)), abi.encode(777)
+        );
+        vm.mockCall(PROXY, abi.encodeCall(IPayable.debt, (address(callback))), abi.encode(55));
+        assertEq(callback.proxyReserves(), 777);
+        assertEq(callback.proxyDebt(), 55);
+    }
 }
