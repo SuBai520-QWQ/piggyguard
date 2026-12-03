@@ -22,9 +22,9 @@ interface ICallbackProxyReserves {
 ///         - onlyCallbackSender: the address the proxy injects into the
 ///           payload's first 160 bits must be our PiggyGuardReactive contract.
 ///         Each function forwards one automated action to the PiggyVault.
-/// @dev The callback contract itself holds no funds; the callback proxy bills
-///      delivery to this contract, so it must keep a reserve via the proxy's
-///      depositTo (see plan R4). Deploy order (plan §2.2): reactive first,
+/// @dev This contract holds no trading position. The proxy can collect fees
+///      from its prepaid credit or request native funds via inherited pay().
+///      Deploy order (plan §2.2): reactive first,
 ///      then this contract, then setCallback() backfills the address.
 contract PiggyGuardCallback is AbstractCallback {
     event ActionReceived(
@@ -75,16 +75,18 @@ contract PiggyGuardCallback is AbstractCallback {
     }
 
     /// @notice DCA tick: buy the risk asset with the vault's fixed DCA amount.
-    ///         The vault reads the price from the feed itself; the event
+    ///         The payload carries the strategy band for an execution-time
+    ///         check; the vault reads the price from the feed itself. The event
     ///         carries the feed price seen at receipt time so off-chain
     ///         parsers can reconcile the execution (fix-03, Perch P22).
-    function executeDCA(address sender, uint256 actionId)
-        external
-        onlyServiceProvider
-        onlyCallbackSender(sender)
-    {
+    function executeDCA(
+        address sender,
+        uint256 stopLossThreshold,
+        uint256 takeProfitThreshold,
+        uint256 actionId
+    ) external onlyServiceProvider onlyCallbackSender(sender) {
         emit ActionReceived("dca", sender, vault.priceFeed().latestPrice(), actionId);
-        vault.executeDCA(actionId);
+        vault.executeDCA(stopLossThreshold, takeProfitThreshold, actionId);
     }
 
     /// @notice Reserve this contract currently holds at the callback proxy;

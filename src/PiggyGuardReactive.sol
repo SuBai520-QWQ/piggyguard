@@ -20,8 +20,7 @@ import { PiggyGuardCallback } from "./PiggyGuardCallback.sol";
 ///            inside the band. The tick also drives the latch timeout
 ///            re-arm described below.
 ///         3. The vault's own result events on Base Sepolia
-///            (StopLossExecuted / StopLossSkipped / TakeProfitExecuted /
-///            TakeProfitSkipped) — see "Latch lifecycle" below.
+///            (four sale results and ActionIgnored for a replay).
 ///         Non-matching logs are ignored silently; react() never reverts on
 ///         purpose, because the network bills reverted reactions anyway
 ///         (official docs) and a revert must never be used as a filter.
@@ -47,25 +46,23 @@ import { PiggyGuardCallback } from "./PiggyGuardCallback.sol";
 ///         was never ordered again. Two layers close that:
 ///
 ///           Layer 1 — result-event confirmation. The owner wires the vault
-///           with setVault(), which subscribes to the four vault result
-///           events on Base Sepolia. Any result event for the action type
-///           whose actionId is at or above the pending one clears that
-///           latch. Nothing is re-sent from the event handler: the next
-///           PriceUpdated re-runs _onPrice() and decides on its own, so
-///           there is no resend loop and no need to parse the Skipped
-///           reason string. (Matching on actionId, not merely on the event
-///           type, is what keeps a late result for an OLD request from
-///           clearing a FRESH latch and letting a take-profit sell twice.)
+///           with setVault(), which subscribes to five vault events on
+///           Base Sepolia. An Executed result or exact replay receipt confirms
+///           completion and KEEPS the crossing latched until the price
+///           returns to the band. A matching Skipped result permits a retry
+///           using the SAME actionId. Nothing is re-sent by the result
+///           handler. Exact id matching prevents an old result from closing
+///           a different crossing.
 ///
 ///           Layer 2 — timeout re-arm. A latch also records the Lasna block
 ///           it was set at. Each Cron tick checks whether a latch has been
-///           set for more than REARM_TIMEOUT_BLOCKS without a confirming
-///           result event; if so it clears the latch and re-runs _onPrice()
+///           pending for more than REARM_TIMEOUT_BLOCKS without a successful
+///           result event; if so it releases the latch and re-runs _onPrice()
 ///           at the last price seen from the feed. 300 blocks is roughly
-///           three Cron periods (~2 min each at ~1s/block), i.e. far longer
-///           than a normal cross-chain delivery, so the re-arm cannot race
-///           a delivery that is merely slow. A re-arm that fails again is
-///           retried by the same mechanism, at most once per 300 blocks.
+///           three Cron periods (~2 min each at ~1s/block). Retries reuse the
+///           pending actionId: even if the original delivery or its result
+///           is merely delayed, the vault cannot execute the sale twice.
+///           A failed retry remains eligible after another timeout.
 ///
 ///         Known limit: the timeout re-arm rides on the Cron subscription,
 ///         so with DCA disabled (setDcaEnabled(false) unsubscribes Cron)
@@ -115,12 +112,12 @@ contract PiggyGuardReactive is AbstractReactive {
     ///         price) — actionId is the SECOND data word.
     bytes32 public constant TAKE_PROFIT_SKIPPED_TOPIC =
         keccak256("TakeProfitSkipped(string,uint256,uint256)");
+    bytes32 public constant ACTION_IGNORED_TOPIC = keccak256("ActionIgnored(uint256,uint256)");
 
     /// @notice Blocks a latch may stay unconfirmed before the Cron tick
     ///         re-arms it (fix-05, layer 2). 300 blocks ≈ 3 Cron periods
-    ///         (~2 min each at ~1s/block), comfortably longer than a normal
-    ///         origin -> Lasna -> destination round trip, so a slow but
-    ///         healthy delivery is never re-armed underneath.
+    ///         (~2 min each at ~1s/block). Delivery may take longer; the
+    ///         same actionId is reused to keep such retries idempotent.
     uint256 public constant REARM_TIMEOUT_BLOCKS = 300;
 
     uint64 private constant CALLBACK_GAS_LIMIT = 1000000;
@@ -134,8 +131,7 @@ contract PiggyGuardReactive is AbstractReactive {
     event DcaUnsubscribeFailed(bytes reason);
     event DcaSkippedReserveDebt(uint256 debt);
     event LatchesReset();
-    /// @notice A vault result event confirmed (or closed) a pending action
-    ///         and released its latch (fix-05, layer 1).
+    /// @notice A vault skip released the latch for a same-id retry.
     event LatchClearedByResult(string action, uint256 actionId);
     /// @notice A latch stayed unconfirmed past REARM_TIMEOUT_BLOCKS and was
     ///         released by the Cron tick, which then re-ran the judgement at
@@ -161,11 +157,12 @@ contract PiggyGuardReactive is AbstractReactive {
     ///         result events are not subscribed and layer 1 is inactive.
     address public vault;
     bool public dcaEnabled = true;
+    bool private cronSubscribed = true;
 
     /// @notice Latches: one callback per crossing; cleared when the price
     ///         returns inside the (stopLoss, takeProfit) band, when the owner
     ///         changes the thresholds, via resetLatches(), when the vault
-    ///         reports a result for the pending action (layer 1), or when
+    ///         reports a skipped result for the pending action (layer 1), or when
     ///         the Cron tick finds the latch unconfirmed past
     ///         REARM_TIMEOUT_BLOCKS (layer 2). A crossing of one side also
     ///         clears the opposite latch. A latch is set only when a callback
@@ -179,10 +176,10 @@ contract PiggyGuardReactive is AbstractReactive {
     uint256 public stopLossLatchedAtBlock;
     uint256 public takeProfitLatchedAtBlock;
 
-    /// @notice actionId of the request each latch is waiting on. A result
-    ///         event only clears the latch when its actionId is at or above
-    ///         this, so a late result for an older request cannot release a
-    ///         fresh latch (fix-05, layer 1).
+    /// @notice Logical action awaiting success. Retries retain this id until
+    ///         execution is confirmed or a price/configuration change resets
+    ///         the crossing. Zero with a set latch means confirmed success.
+    ///         Result events must match this id exactly.
     uint256 public pendingStopLossId;
     uint256 public pendingTakeProfitId;
 
@@ -190,9 +187,12 @@ contract PiggyGuardReactive is AbstractReactive {
     ///         no way to read the origin-chain feed from Lasna, so it re-runs
     ///         the judgement at the most recent price it was told about.
     uint256 public lastObservedPrice;
+    uint256 private lastPriceBlock;
+    uint256 private lastPriceLogIndex;
+    uint256 private lastCronBlock;
 
-    /// @notice Id handed to the next callback. Shared by all three actions so
-    ///         the vault can reject duplicates and out-of-order deliveries.
+    /// @notice Highest allocated logical action id, shared by all three types.
+    ///         Transport retries reuse their crossing's existing id.
     uint256 public actionCounter;
     /// @notice Last system-debt value reported via DcaSkippedReserveDebt;
     ///         the event fires only when this value changes, so a long debt
@@ -247,7 +247,7 @@ contract PiggyGuardReactive is AbstractReactive {
         emit CallbackUpdated(callback_);
     }
 
-    /// @notice Wire the destination-chain vault and subscribe to its four
+    /// @notice Wire the destination-chain vault and subscribe to its five
     ///         result events on Base Sepolia (fix-05, layer 1). Same
     ///         post-deploy backfill pattern as setCallback: the vault is
     ///         deployed before this contract, so the address is known by the
@@ -256,39 +256,23 @@ contract PiggyGuardReactive is AbstractReactive {
     function setVault(address vault_) external onlyOwner {
         if (vault_ == address(0)) revert ZeroAddress();
         if (vault_ == vault) return;
+        // Ignoring old-vault logs in react() does not stop their billing.
+        // Replace subscriptions atomically; a failed unsubscribe leaves the
+        // old wiring intact so the owner can retry the entire replacement.
+        bytes32[5] memory topics = [STOP_LOSS_EXECUTED_TOPIC, STOP_LOSS_SKIPPED_TOPIC,
+            TAKE_PROFIT_EXECUTED_TOPIC, TAKE_PROFIT_SKIPPED_TOPIC, ACTION_IGNORED_TOPIC];
+        for (uint256 index; index < topics.length; ++index) {
+            uint256 topic = uint256(topics[index]);
+            if (vault != address(0)) {
+                SYSTEM.unsubscribe(BASE_SEPOLIA_CHAIN_ID, vault, topic, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            }
+            SYSTEM.subscribe(BASE_SEPOLIA_CHAIN_ID, vault_, topic, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+        }
+        if (vault != address(0)) {
+            _clearStopLossLatch();
+            _clearTakeProfitLatch();
+        }
         vault = vault_;
-        SYSTEM.subscribe(
-            BASE_SEPOLIA_CHAIN_ID,
-            vault_,
-            uint256(STOP_LOSS_EXECUTED_TOPIC),
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE
-        );
-        SYSTEM.subscribe(
-            BASE_SEPOLIA_CHAIN_ID,
-            vault_,
-            uint256(STOP_LOSS_SKIPPED_TOPIC),
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE
-        );
-        SYSTEM.subscribe(
-            BASE_SEPOLIA_CHAIN_ID,
-            vault_,
-            uint256(TAKE_PROFIT_EXECUTED_TOPIC),
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE
-        );
-        SYSTEM.subscribe(
-            BASE_SEPOLIA_CHAIN_ID,
-            vault_,
-            uint256(TAKE_PROFIT_SKIPPED_TOPIC),
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE,
-            REACTIVE_IGNORE
-        );
         emit VaultUpdated(vault_);
     }
 
@@ -301,6 +285,7 @@ contract PiggyGuardReactive is AbstractReactive {
         if (stopLoss_ == 0 || stopLoss_ >= takeProfit_) {
             revert InvalidThresholds(stopLoss_, takeProfit_);
         }
+        if (stopLoss_ == stopLoss && takeProfit_ == takeProfit) return;
         stopLoss = stopLoss_;
         takeProfit = takeProfit_;
         _clearStopLossLatch();
@@ -308,9 +293,8 @@ contract PiggyGuardReactive is AbstractReactive {
         emit ThresholdsUpdated(stopLoss_, takeProfit_);
     }
 
-    /// @notice Re-arm both crossings without touching the band: the recovery
-    ///         path when a callback request failed (CallbackRequestFailed)
-    ///         after its latch was set (review M5).
+    /// @notice Explicitly start a fresh crossing. Use forceCheck for a retry
+    ///         of an uncertain delivery: it preserves the original id.
     function resetLatches() external onlyOwner {
         _clearStopLossLatch();
         _clearTakeProfitLatch();
@@ -328,23 +312,22 @@ contract PiggyGuardReactive is AbstractReactive {
     ///         owner-supplied because this contract cannot read the
     ///         origin-chain feed from Lasna.
     function forceCheck(uint256 price_) external onlyOwner {
+        if (price_ != 0 && price_ <= stopLoss && pendingStopLossId != 0) stopLossLatched = false;
+        if (price_ >= takeProfit && pendingTakeProfitId != 0) takeProfitLatched = false;
         _onPrice(price_);
     }
 
     function setDcaEnabled(bool enabled_) external onlyOwner {
-        if (enabled_ == dcaEnabled) return;
+        if (enabled_ == dcaEnabled && enabled_ == cronSubscribed) return;
         dcaEnabled = enabled_;
         // Keep the Cron subscription in step with the flag (review M2): a
         // disabled DCA must stop the per-tick billing, not just the requests.
         if (enabled_) {
-            SYSTEM.subscribe(
-                LASNA_CHAIN_ID,
-                CRON_CONTRACT,
-                cronTopic,
-                REACTIVE_IGNORE,
-                REACTIVE_IGNORE,
-                REACTIVE_IGNORE
-            );
+            if (!cronSubscribed) {
+                SYSTEM.subscribe(LASNA_CHAIN_ID, CRON_CONTRACT, cronTopic,
+                    REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+                cronSubscribed = true;
+            }
         } else {
             // Unsubscribing a subscription that is not active (e.g. the
             // constructor's subscribe never landed) may revert on the real
@@ -360,7 +343,7 @@ contract PiggyGuardReactive is AbstractReactive {
                 REACTIVE_IGNORE,
                 REACTIVE_IGNORE,
                 REACTIVE_IGNORE
-            ) { } catch (bytes memory reason) {
+            ) { cronSubscribed = false; } catch (bytes memory reason) {
                 emit DcaUnsubscribeFailed(reason);
             }
         }
@@ -377,12 +360,16 @@ contract PiggyGuardReactive is AbstractReactive {
             log_.chainId == BASE_SEPOLIA_CHAIN_ID && log_.contractAddress == priceFeed
                 && log_.topic0 == PRICE_UPDATED_TOPIC
         ) {
+            if (log_.topic1 == 0 || log_.blockNumber < lastPriceBlock
+                || (log_.blockNumber == lastPriceBlock && log_.logIndex <= lastPriceLogIndex)) return;
+            lastPriceBlock = log_.blockNumber;
+            lastPriceLogIndex = log_.logIndex;
             _onPrice(log_.topic1);
             return;
         }
         // Vault result events on Base Sepolia (fix-05, layer 1). Same
         // re-check discipline: only the wired vault, only on the origin
-        // chain, only the four result topics.
+        // chain, only the sale and replay result topics.
         if (
             vault != address(0) && log_.chainId == BASE_SEPOLIA_CHAIN_ID
                 && log_.contractAddress == vault && _isVaultResultTopic(log_.topic0)
@@ -400,6 +387,8 @@ contract PiggyGuardReactive is AbstractReactive {
             log_.chainId == LASNA_CHAIN_ID && log_.contractAddress == CRON_CONTRACT
                 && log_.topic0 == cronTopic
         ) {
+            if (log_.blockNumber <= lastCronBlock) return;
+            lastCronBlock = log_.blockNumber;
             _rearmStaleLatches();
             if (dcaEnabled && !stopLossLatched && !takeProfitLatched && _lastPriceInBand()) {
                 _requestDcaUnlessInDebt();
@@ -409,17 +398,16 @@ contract PiggyGuardReactive is AbstractReactive {
         // Anything else: ignore silently, never revert.
     }
 
-    /// @dev True for the four vault result topics this contract subscribes to.
+    /// @dev True for the vault result topics this contract subscribes to.
     function _isVaultResultTopic(uint256 topic_) internal pure returns (bool) {
         bytes32 t = bytes32(topic_);
         return t == STOP_LOSS_EXECUTED_TOPIC || t == STOP_LOSS_SKIPPED_TOPIC
-            || t == TAKE_PROFIT_EXECUTED_TOPIC || t == TAKE_PROFIT_SKIPPED_TOPIC;
+            || t == TAKE_PROFIT_EXECUTED_TOPIC || t == TAKE_PROFIT_SKIPPED_TOPIC || t == ACTION_IGNORED_TOPIC;
     }
 
-    /// @dev Layer 1: a vault result event releases the latch of its action
-    ///      type. Deliberately does NOT re-send: the next PriceUpdated re-runs
-    ///      _onPrice() and decides on its own, which is what keeps this free
-    ///      of a resend loop.
+    /// @dev Successful results close delivery tracking while preserving the
+    ///      crossing latch. Skips permit retries with the same id. Never send
+    ///      from this handler, and never let a delayed skip undo a success.
     ///
     ///      The actionId is read straight out of the data words instead of
     ///      via abi.decode, so a malformed payload can never revert react().
@@ -427,29 +415,35 @@ contract PiggyGuardReactive is AbstractReactive {
     ///      string offset in word 0 and actionId in word 1.
     function _onVaultResult(IReactive.LogRecord calldata log_) internal {
         bytes32 topic = bytes32(log_.topic0);
-
-        if (topic == STOP_LOSS_EXECUTED_TOPIC || topic == STOP_LOSS_SKIPPED_TOPIC) {
-            uint256 wordIndex = topic == STOP_LOSS_EXECUTED_TOPIC ? 0 : 1;
-            (uint256 id, bool ok) = _dataWord(log_.data, wordIndex);
-            if (!ok) return;
-            if (!stopLossLatched) return;
-            // A result for an older request must not release a fresh latch:
-            // that would let the next price event re-fire an action the vault
-            // already executed (a second take-profit sells another 50%).
-            if (pendingStopLossId != 0 && id < pendingStopLossId) return;
-            _clearStopLossLatch();
-            emit LatchClearedByResult("stopLoss", id);
+        bool skipped = topic == STOP_LOSS_SKIPPED_TOPIC || topic == TAKE_PROFIT_SKIPPED_TOPIC;
+        (uint256 id, bool ok) = _dataWord(log_.data, skipped ? 1 : 0);
+        if (!ok || id == 0) return;
+        bool replay = topic == ACTION_IGNORED_TOPIC;
+        if (replay) {
+            (uint256 executedId, bool hasWatermark) = _dataWord(log_.data, 1);
+            if (!hasWatermark || executedId != id) return;
+        }
+        if (id == pendingStopLossId && (replay || topic == STOP_LOSS_EXECUTED_TOPIC || topic == STOP_LOSS_SKIPPED_TOPIC)) {
+            if (!skipped) {
+                pendingStopLossId = 0;
+                stopLossLatched = true;
+                stopLossLatchedAtBlock = 0;
+            } else {
+                stopLossLatched = false;
+                emit LatchClearedByResult("stopLoss", id);
+            }
             return;
         }
 
-        if (topic == TAKE_PROFIT_EXECUTED_TOPIC || topic == TAKE_PROFIT_SKIPPED_TOPIC) {
-            uint256 wordIndex = topic == TAKE_PROFIT_EXECUTED_TOPIC ? 0 : 1;
-            (uint256 id, bool ok) = _dataWord(log_.data, wordIndex);
-            if (!ok) return;
-            if (!takeProfitLatched) return;
-            if (pendingTakeProfitId != 0 && id < pendingTakeProfitId) return;
-            _clearTakeProfitLatch();
-            emit LatchClearedByResult("takeProfit", id);
+        if (id == pendingTakeProfitId && (replay || topic == TAKE_PROFIT_EXECUTED_TOPIC || topic == TAKE_PROFIT_SKIPPED_TOPIC)) {
+            if (!skipped) {
+                pendingTakeProfitId = 0;
+                takeProfitLatched = true;
+                takeProfitLatchedAtBlock = 0;
+            } else {
+                takeProfitLatched = false;
+                emit LatchClearedByResult("takeProfit", id);
+            }
         }
     }
 
@@ -459,14 +453,14 @@ contract PiggyGuardReactive is AbstractReactive {
     ///      retry rate is bounded by the Cron period no matter how many
     ///      failures pile up.
     function _rearmStaleLatches() internal {
-        if (stopLossLatched && block.number > stopLossLatchedAtBlock + REARM_TIMEOUT_BLOCKS) {
-            _clearStopLossLatch();
+        if (pendingStopLossId != 0 && block.number > stopLossLatchedAtBlock + REARM_TIMEOUT_BLOCKS) {
+            stopLossLatched = false;
             emit LatchRearmedOnTimeout("stopLoss", lastObservedPrice);
             if (lastObservedPrice != 0) _onPrice(lastObservedPrice);
             return;
         }
-        if (takeProfitLatched && block.number > takeProfitLatchedAtBlock + REARM_TIMEOUT_BLOCKS) {
-            _clearTakeProfitLatch();
+        if (pendingTakeProfitId != 0 && block.number > takeProfitLatchedAtBlock + REARM_TIMEOUT_BLOCKS) {
+            takeProfitLatched = false;
             emit LatchRearmedOnTimeout("takeProfit", lastObservedPrice);
             if (lastObservedPrice != 0) _onPrice(lastObservedPrice);
         }
@@ -507,26 +501,20 @@ contract PiggyGuardReactive is AbstractReactive {
         // origin-chain feed from Lasna (fix-05).
         lastObservedPrice = price_;
         if (price_ <= stopLoss) {
+            _clearTakeProfitLatch();
             if (!stopLossLatched) {
                 // The latch is set only when a request was really handed
                 // out: before setCallback() wires the destination, the
                 // crossing stays armed (fix-03, Perch P11).
                 if (_requestStopLoss(price_)) {
                     stopLossLatched = true;
-                    stopLossLatchedAtBlock = block.number;
-                    // _requestStopLoss consumed exactly one id, so the
-                    // counter now holds the id this latch waits on.
-                    pendingStopLossId = actionCounter;
-                    _clearTakeProfitLatch();
                 }
             }
         } else if (price_ >= takeProfit) {
+            _clearStopLossLatch();
             if (!takeProfitLatched) {
                 if (_requestTakeProfit(price_)) {
                     takeProfitLatched = true;
-                    takeProfitLatchedAtBlock = block.number;
-                    pendingTakeProfitId = actionCounter;
-                    _clearStopLossLatch();
                 }
             }
         } else {
@@ -551,7 +539,12 @@ contract PiggyGuardReactive is AbstractReactive {
         // silently — a callback to address(0) can never succeed, but every
         // react() that asks for one is still billed against the reserves.
         if (callback == address(0)) return false;
-        uint256 actionId = ++actionCounter;
+        uint256 actionId = pendingStopLossId;
+        if (actionId == 0) {
+            actionId = ++actionCounter;
+            pendingStopLossId = actionId;
+        }
+        stopLossLatchedAtBlock = block.number;
         bytes memory payload = abi.encodeCall(
             PiggyGuardCallback.executeStopLoss, (address(0), price_, stopLoss, actionId)
         );
@@ -570,7 +563,12 @@ contract PiggyGuardReactive is AbstractReactive {
     ///         carrying the current takeProfit threshold).
     function _requestTakeProfit(uint256 price_) internal returns (bool sent) {
         if (callback == address(0)) return false; // M12, see _requestStopLoss
-        uint256 actionId = ++actionCounter;
+        uint256 actionId = pendingTakeProfitId;
+        if (actionId == 0) {
+            actionId = ++actionCounter;
+            pendingTakeProfitId = actionId;
+        }
+        takeProfitLatchedAtBlock = block.number;
         bytes memory payload = abi.encodeCall(
             PiggyGuardCallback.executeTakeProfit, (address(0), price_, takeProfit, actionId)
         );
@@ -619,15 +617,17 @@ contract PiggyGuardReactive is AbstractReactive {
         }
     }
 
-    /// @notice Request a DCA callback. The vault reads the price from the
-    ///         feed itself, so the payload carries no price.
+    /// @notice Request a DCA callback. The vault reads the current feed price
+    ///         and re-checks this band, so a delayed buy cannot undo an exit.
     /// @return sent Same contract as _requestStopLoss; the Cron caller has
     ///         no latch to set, but the return value keeps the three
     ///         request paths uniform (fix-04, round-3 H1).
     function _requestDca() internal returns (bool sent) {
         if (callback == address(0)) return false; // M12, see _requestStopLoss
         uint256 actionId = ++actionCounter;
-        bytes memory payload = abi.encodeCall(PiggyGuardCallback.executeDCA, (address(0), actionId));
+        bytes memory payload = abi.encodeCall(
+            PiggyGuardCallback.executeDCA, (address(0), stopLoss, takeProfit, actionId)
+        );
         sent = _sendCallback(actionId, payload);
         if (sent) {
             emit ActionRequested("dca", actionId, 0, block.timestamp);

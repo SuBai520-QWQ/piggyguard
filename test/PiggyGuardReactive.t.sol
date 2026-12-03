@@ -12,10 +12,9 @@ import { MockSystem } from "./mocks/MockSystem.sol";
 /// @notice Unit tests for the reactive decision logic (latches, band re-arm,
 ///         Cron DCA, silent ignore of foreign logs, and the fix-05 result-event
 ///         confirmation / timeout re-arm pair).
-/// @dev The constructor's SYSTEM.subscribe calls target the real SYSTEM address
-///      (0x8888...), which has no code on a local test chain — those calls
-///      succeed silently. react() is invoked via vm.prank(SYSTEM) so the
-///      onlySystem guard passes, and requestCallbackV_1_0 likewise no-ops.
+/// @dev MockSystem is etched at the real SYSTEM address (0x8888...) so the
+///      constructor and callback requests execute against recorded mock calls.
+///      react() is invoked via vm.prank(SYSTEM) so onlySystem passes.
 ///      ActionRequested events are counted to prove exactly-once firing.
 ///      MockSystem (etched at SYSTEM) additionally records the two
 ///      subscriptions and every callback request, so the tests can assert the
@@ -51,6 +50,8 @@ contract PiggyGuardReactiveTest is Test {
     MockPriceFeed feed;
     PiggyGuardReactive guard;
     MockSystem system;
+    uint256 private priceIndex;
+    uint256 private cronNumber;
 
     function setUp() public {
         // The guard's constructor calls SYSTEM.subscribe; on a local chain
@@ -74,7 +75,7 @@ contract PiggyGuardReactiveTest is Test {
         return guard.CRON100_TOPIC();
     }
 
-    function priceLog(uint256 price_) internal view returns (IReactive.LogRecord memory) {
+    function priceLog(uint256 price_) internal returns (IReactive.LogRecord memory) {
         return IReactive.LogRecord({
             chainId: BASE_SEPOLIA_CHAIN_ID,
             contractAddress: address(feed),
@@ -84,14 +85,15 @@ contract PiggyGuardReactiveTest is Test {
             topic3: 0,
             data: "",
             blockNumber: 1,
-            opCode: 0,
+            opCode: 2,
             blockHash: 0,
             txHash: 0,
-            logIndex: 0
+            logIndex: ++priceIndex
         });
     }
 
-    function cronLog() internal view returns (IReactive.LogRecord memory) {
+    function cronLog() internal returns (IReactive.LogRecord memory) {
+        cronNumber += 100;
         return IReactive.LogRecord({
             chainId: LASNA_CHAIN_ID,
             contractAddress: guard.CRON_CONTRACT(),
@@ -99,9 +101,9 @@ contract PiggyGuardReactiveTest is Test {
             topic1: 0,
             topic2: 0,
             topic3: 0,
-            data: "",
-            blockNumber: 1,
-            opCode: 0,
+            data: abi.encode(cronNumber),
+            blockNumber: cronNumber,
+            opCode: 1,
             blockHash: 0,
             txHash: 0,
             logIndex: 0
@@ -223,9 +225,11 @@ contract PiggyGuardReactiveTest is Test {
 
     function assertDcaPayload(uint256 expectedActionId) internal view {
         assertCallbackEnvelope(PiggyGuardCallback.executeDCA.selector);
-        (address sender, uint256 actionId) =
-            abi.decode(payloadArgs(system.lastPayload()), (address, uint256));
+        (address sender, uint256 stopLoss, uint256 takeProfit, uint256 actionId) =
+            abi.decode(payloadArgs(system.lastPayload()), (address, uint256, uint256, uint256));
         assertEq(sender, address(0));
+        assertEq(stopLoss, guard.stopLoss());
+        assertEq(takeProfit, guard.takeProfit());
         assertEq(actionId, expectedActionId);
     }
 
@@ -245,6 +249,7 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(chainId0, BASE_SEPOLIA_CHAIN_ID); // Base Sepolia
         assertEq(contract0, address(feed)); // MockPriceFeed
         assertEq(topic00, PRICE_TOPIC); // PriceUpdated(uint256,uint256)
+        assertEq(bytes32(topic00), MockPriceFeed.PriceUpdated.selector);
         assertEq(topic10, REACTIVE_IGNORE);
         assertEq(topic20, REACTIVE_IGNORE);
         assertEq(topic30, REACTIVE_IGNORE);
@@ -260,6 +265,7 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(chainId1, LASNA_CHAIN_ID); // Lasna
         assertEq(contract1, CRON_CONTRACT); // 0x0000...fffFfF
         assertEq(topic01, CRON_TOPIC); // Cron100(uint256)
+        assertEq(bytes32(topic01), keccak256("Cron100(uint256)"));
         assertEq(topic11, REACTIVE_IGNORE);
         assertEq(topic21, REACTIVE_IGNORE);
         assertEq(topic31, REACTIVE_IGNORE);
@@ -489,7 +495,7 @@ contract PiggyGuardReactiveTest is Test {
             topic1: 0,
             topic2: 0,
             topic3: 0,
-            data: "",
+            data: abi.encode(uint256(100)),
             blockNumber: 1,
             opCode: 0,
             blockHash: 0,
@@ -629,6 +635,19 @@ contract PiggyGuardReactiveTest is Test {
         system.setFailUnsubscribe(false);
         guard.setDcaEnabled(true);
         assertTrue(guard.dcaEnabled());
+        assertEq(system.subscribeCalls(), 2, "failed unsubscribe kept the existing Cron subscription");
+    }
+
+    function testDisabledCronUnsubscribeCanBeRetriedAfterFailure() public {
+        system.setFailUnsubscribe(true);
+        guard.setDcaEnabled(false);
+        system.setFailUnsubscribe(false);
+        guard.setDcaEnabled(false);
+        guard.setDcaEnabled(false);
+        assertEq(system.unsubscribeCalls(), 1);
+        assertFalse(guard.dcaEnabled());
+        guard.setDcaEnabled(true);
+        assertEq(system.subscribeCalls(), 3);
     }
 
     // ---- fix-04 (Perch round-3 H1): a failed callback request must -------
@@ -656,9 +675,9 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(countActions(), 1);
         assertEq(system.callbackRequests(), 1);
         assertTrue(guard.stopLossLatched());
-        // The failed attempt burned action id 1; the retry carries id 2.
+        // The retry belongs to the same logical crossing and retains id 1.
         assertPricePayload(
-            PiggyGuardCallback.executeStopLoss.selector, 84_00000000, 90_00000000, 2
+            PiggyGuardCallback.executeStopLoss.selector, 84_00000000, 90_00000000, 1
         );
     }
 
@@ -728,7 +747,7 @@ contract PiggyGuardReactiveTest is Test {
 
     function testVaultResultSubscriptions() public {
         guard.setVault(VAULT);
-        assertEq(system.subscribeCalls(), 6); // 2 constructor + 4 result topics
+        assertEq(system.subscribeCalls(), 7); // price, Cron, four sale results, replay receipt
 
         (
             uint256 c2,
@@ -789,13 +808,25 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(t15, REACTIVE_IGNORE);
         assertEq(t25, REACTIVE_IGNORE);
         assertEq(t35, REACTIVE_IGNORE);
+        _assertReplaySubscription();
+    }
+
+    function _assertReplaySubscription() internal view {
+        (uint256 chain, address emitter, uint256 topic, uint256 first, uint256 second, uint256 third) =
+            system.subscriptions(6);
+        assertEq(chain, BASE_SEPOLIA_CHAIN_ID);
+        assertEq(emitter, VAULT);
+        assertEq(topic, uint256(keccak256("ActionIgnored(uint256,uint256)")));
+        assertEq(first, REACTIVE_IGNORE);
+        assertEq(second, REACTIVE_IGNORE);
+        assertEq(third, REACTIVE_IGNORE);
     }
 
     function testSetVaultIsIdempotentAndOwnerOnly() public {
         guard.setVault(VAULT);
-        assertEq(system.subscribeCalls(), 6);
+        assertEq(system.subscribeCalls(), 7);
         guard.setVault(VAULT); // same address: no double subscription
-        assertEq(system.subscribeCalls(), 6);
+        assertEq(system.subscribeCalls(), 7);
 
         vm.prank(address(0xBAD));
         vm.expectRevert(
@@ -824,19 +855,18 @@ contract PiggyGuardReactiveTest is Test {
         vm.prank(SYSTEM);
         guard.react(stopLossSkippedLog(1, 85_00000000));
         assertFalse(guard.stopLossLatched());
-        assertEq(guard.pendingStopLossId(), 0);
-        assertEq(guard.stopLossLatchedAtBlock(), 0);
+        assertEq(guard.pendingStopLossId(), 1); // retained for an idempotent retry
         assertEq(system.callbackRequests(), 1); // the result never re-sends
 
-        // Same price pushed again: the condition still holds -> new request.
+        // Same price pushed again: retry the pending logical action.
         vm.recordLogs();
         vm.prank(SYSTEM);
         guard.react(priceLog(85_00000000));
         assertEq(countActions(), 1);
         assertEq(system.callbackRequests(), 2);
         assertTrue(guard.stopLossLatched());
-        assertEq(guard.pendingStopLossId(), 2);
-        assertPricePayload(PiggyGuardCallback.executeStopLoss.selector, 85_00000000, 90_00000000, 2);
+        assertEq(guard.pendingStopLossId(), 1);
+        assertPricePayload(PiggyGuardCallback.executeStopLoss.selector, 85_00000000, 90_00000000, 1);
     }
 
     /// @notice Brief test 2 (second half): after the Skipped result, a price
@@ -857,10 +887,9 @@ contract PiggyGuardReactiveTest is Test {
         assertFalse(guard.stopLossLatched());
     }
 
-    /// @notice Brief test 3: an Executed result releases the latch, produces
-    ///         no request of its own, and an in-band price afterwards stays
-    ///         silent — no double-fire.
-    function testExecutedResultClearsLatchWithoutRefire() public {
+    /// @notice Execution closes delivery tracking but retains the crossing
+    ///         latch; returning in-band then re-arms without sending.
+    function testExecutedResultConfirmsLatchWithoutRefire() public {
         guard.setVault(VAULT);
         vm.prank(SYSTEM);
         guard.react(priceLog(85_00000000));
@@ -868,7 +897,7 @@ contract PiggyGuardReactiveTest is Test {
 
         vm.prank(SYSTEM);
         guard.react(stopLossExecutedLog(1, 85_00000000, 2_00000000, 170_00000000));
-        assertFalse(guard.stopLossLatched());
+        assertTrue(guard.stopLossLatched());
         assertEq(guard.pendingStopLossId(), 0);
         assertEq(system.callbackRequests(), 1); // no auto-resend from the result
 
@@ -892,7 +921,7 @@ contract PiggyGuardReactiveTest is Test {
         vm.prank(SYSTEM);
         guard.react(takeProfitSkippedLog(1, 130_00000000));
         assertFalse(guard.takeProfitLatched());
-        assertEq(guard.pendingTakeProfitId(), 0);
+        assertEq(guard.pendingTakeProfitId(), 1); // skips retain the retry id
         assertEq(system.callbackRequests(), 1);
     }
 
@@ -1000,14 +1029,14 @@ contract PiggyGuardReactiveTest is Test {
 
         // The stale latch was released and the action re-requested at the
         // last observed price ($85, still below the $90 line), which
-        // re-latched on the new id.
+        // re-latched on the SAME id to tolerate a delayed first delivery.
         assertEq(countActions(), 1); // exactly one re-request
         assertEq(system.callbackRequests(), 2);
         assertTrue(guard.stopLossLatched());
-        assertEq(guard.pendingStopLossId(), 2);
+        assertEq(guard.pendingStopLossId(), 1);
         assertEq(guard.stopLossLatchedAtBlock(), 1000 + guard.REARM_TIMEOUT_BLOCKS() + 1);
         assertPricePayload(
-            PiggyGuardCallback.executeStopLoss.selector, 85_00000000, 90_00000000, 2
+            PiggyGuardCallback.executeStopLoss.selector, 85_00000000, 90_00000000, 1
         );
     }
 
@@ -1055,10 +1084,10 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(countActions(), 1);
         assertEq(system.callbackRequests(), 2);
         assertTrue(guard.takeProfitLatched());
-        assertEq(guard.pendingTakeProfitId(), 2);
+        assertEq(guard.pendingTakeProfitId(), 1);
         assertEq(guard.takeProfitLatchedAtBlock(), 2000 + guard.REARM_TIMEOUT_BLOCKS() + 1);
         assertPricePayload(
-            PiggyGuardCallback.executeTakeProfit.selector, 130_00000000, 120_00000000, 2
+            PiggyGuardCallback.executeTakeProfit.selector, 130_00000000, 120_00000000, 1
         );
     }
 
@@ -1076,11 +1105,11 @@ contract PiggyGuardReactiveTest is Test {
         // The delivery landed and executed.
         vm.prank(SYSTEM);
         guard.react(stopLossExecutedLog(1, 85_00000000, 2_00000000, 170_00000000));
-        assertFalse(guard.stopLossLatched());
+        assertTrue(guard.stopLossLatched());
         assertEq(guard.pendingStopLossId(), 0);
 
         // Long after the timeout would have fired: the Cron tick finds no
-        // latch to re-arm (the result already cleared it, so the stop-loss
+        // pending action to retry (the result confirmed it, so the stop-loss
         // must NOT re-fire). With the price still below the band it does
         // not buy back in either (DCA band gate, stage-3 optimisation —
         // this assertion replaces the pre-gate "tick just buys" behaviour,
@@ -1094,11 +1123,12 @@ contract PiggyGuardReactiveTest is Test {
 
         assertEq(countActions(), 0); // no re-armed stop-loss, no DCA
         assertEq(system.callbackRequests(), 1); // the original stop-loss only
-        assertFalse(guard.stopLossLatched());
+        assertTrue(guard.stopLossLatched());
 
         // Once the price returns inside the band, DCA resumes as usual.
         vm.prank(SYSTEM);
         guard.react(priceLog(100_00000000));
+        log = cronLog();
         vm.recordLogs();
         vm.prank(SYSTEM);
         guard.react(log);
@@ -1120,15 +1150,15 @@ contract PiggyGuardReactiveTest is Test {
         vm.roll(1000 + guard.REARM_TIMEOUT_BLOCKS() + 1);
         IReactive.LogRecord memory log = cronLog();
         vm.prank(SYSTEM);
-        guard.react(log); // re-arm -> id 2
+        guard.react(log); // re-arm -> retry id 1
         assertEq(system.callbackRequests(), 2);
-        assertEq(guard.pendingStopLossId(), 2);
+        assertEq(guard.pendingStopLossId(), 1);
 
         // Next Cron tick, same block range: the latch is fresh, no re-arm.
         vm.prank(SYSTEM);
         guard.react(log);
         assertEq(system.callbackRequests(), 2);
-        assertEq(guard.pendingStopLossId(), 2);
+        assertEq(guard.pendingStopLossId(), 1);
     }
 
     // ---- reserve debt guard on DCA (stage-3 optimisation) ----
@@ -1154,6 +1184,7 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(guard.actionCounter(), 0);
         assertEq(countReserveSkips(), 1); // reported once
 
+        log = cronLog();
         vm.recordLogs();
         vm.prank(SYSTEM);
         guard.react(log);
@@ -1169,6 +1200,7 @@ contract PiggyGuardReactiveTest is Test {
         assertEq(system.callbackRequests(), 0);
 
         system.setDebt(0);
+        log = cronLog();
         vm.prank(SYSTEM);
         guard.react(log);
         assertEq(system.callbackRequests(), 1); // DCA flows again
@@ -1184,7 +1216,7 @@ contract PiggyGuardReactiveTest is Test {
 
     // ---- DCA band gate (stage-3 optimisation) ----
 
-    function testDcaSkippedWhilePriceBelowBandAfterLatchClears() public {
+    function testDcaSkippedWhilePriceBelowBandAfterExecutionConfirms() public {
         guard.setVault(VAULT);
         vm.prank(SYSTEM);
         guard.react(priceLog(85_00000000)); // stop-loss requested (id 1)
@@ -1192,7 +1224,7 @@ contract PiggyGuardReactiveTest is Test {
 
         vm.prank(SYSTEM);
         guard.react(stopLossExecutedLog(1, 85_00000000, 2_00000000, 170_00000000));
-        assertFalse(guard.stopLossLatched()); // latch cleared, price still $85
+        assertTrue(guard.stopLossLatched()); // confirmed crossing, price still $85
 
         IReactive.LogRecord memory log = cronLog();
         vm.prank(SYSTEM);
@@ -1201,8 +1233,207 @@ contract PiggyGuardReactiveTest is Test {
 
         vm.prank(SYSTEM);
         guard.react(priceLog(100_00000000)); // price back inside the band
+        log = cronLog();
         vm.prank(SYSTEM);
         guard.react(log);
         assertEq(system.callbackRequests(), 2); // DCA resumes
+    }
+
+    function testAudit_ResultMustMatchPendingIdExactly() public {
+        guard.setVault(VAULT);
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85e8));
+        vm.prank(SYSTEM);
+        guard.react(stopLossExecutedLog(999, 85e8, 2e8, 170e8));
+        assertEq(guard.pendingStopLossId(), 1);
+        vm.prank(SYSTEM);
+        guard.react(stopLossSkippedLog(999, 85e8));
+        assertTrue(guard.stopLossLatched());
+        assertEq(guard.pendingStopLossId(), 1);
+    }
+
+    function testAudit_DelayedSkipCannotUndoConfirmedExecution() public {
+        guard.setVault(VAULT);
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85e8));
+        vm.prank(SYSTEM);
+        guard.react(stopLossExecutedLog(1, 85e8, 2e8, 170e8));
+        vm.prank(SYSTEM);
+        guard.react(stopLossSkippedLog(1, 85e8));
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85e8));
+        assertTrue(guard.stopLossLatched());
+        assertEq(guard.pendingStopLossId(), 0);
+        assertEq(system.callbackRequests(), 1);
+    }
+
+    function testAudit_SkippedDeliveryRetriesOnCronWithQuietFeed() public {
+        guard.setVault(VAULT);
+        vm.prank(SYSTEM);
+        guard.react(priceLog(85e8));
+        vm.prank(SYSTEM);
+        guard.react(stopLossSkippedLog(1, 85e8));
+        vm.roll(block.number + guard.REARM_TIMEOUT_BLOCKS() + 1);
+        IReactive.LogRecord memory log = cronLog();
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(guard.pendingStopLossId(), 1);
+        assertTrue(guard.stopLossLatched());
+        assertEq(system.callbackRequests(), 2);
+        assertEq(guard.actionCounter(), 1);
+    }
+
+    function testAudit_VaultReplacementUnsubscribesOldResultEvents() public {
+        guard.setVault(VAULT);
+        guard.forceCheck(130e8);
+        guard.setVault(address(0x1234));
+        assertEq(system.unsubscribeCalls(), 5);
+        assertEq(system.subscribeCalls(), 12);
+        assertEq(guard.vault(), address(0x1234));
+        assertEq(guard.pendingTakeProfitId(), 0);
+        assertFalse(guard.takeProfitLatched());
+        guard.forceCheck(130e8);
+        assertEq(guard.pendingTakeProfitId(), 2);
+    }
+
+    function testAudit_VaultReplacementFailureKeepsOldWiring() public {
+        guard.setVault(VAULT);
+        guard.forceCheck(85e8);
+        system.setFailUnsubscribe(true);
+        vm.expectRevert("MockSystem: unsubscribe failed");
+        guard.setVault(address(0x1234));
+        assertEq(guard.vault(), VAULT);
+        assertEq(system.subscribeCalls(), 7);
+        assertEq(system.unsubscribeCalls(), 0);
+        assertEq(guard.pendingStopLossId(), 1);
+        assertTrue(guard.stopLossLatched());
+    }
+
+    function testAudit_OwnerConfigurationCannotBeChangedByStranger() public {
+        address stranger = address(0xBAD);
+        bytes memory expected = abi.encodeWithSelector(PiggyGuardReactive.NotOwner.selector, stranger);
+        vm.startPrank(stranger);
+        vm.expectRevert(expected);
+        guard.setCallback(address(1));
+        vm.expectRevert(expected);
+        guard.setThresholds(1, 2);
+        vm.expectRevert(expected);
+        guard.resetLatches();
+        vm.expectRevert(expected);
+        guard.setDcaEnabled(false);
+        vm.stopPrank();
+        vm.expectRevert(PiggyGuardReactive.ZeroAddress.selector);
+        guard.setCallback(address(0));
+        vm.expectRevert(PiggyGuardReactive.ZeroAddress.selector);
+        new PiggyGuardReactive(address(0), 90e8, 120e8, CRON_TOPIC);
+    }
+
+    function testAudit_ForeignCronAndUnsubscribedTopicsStayInert() public {
+        IReactive.LogRecord memory log = cronLog();
+        log.chainId = 1;
+        vm.prank(SYSTEM);
+        guard.react(log);
+        log.chainId = LASNA_CHAIN_ID;
+        log.topic0 ^= 1;
+        vm.prank(SYSTEM);
+        guard.react(log);
+        assertEq(system.callbackRequests(), 0);
+    }
+
+    function testPriceCursorUsesOriginBlockThenLogIndex() public {
+        IReactive.LogRecord memory record = priceLog(130e8);
+        record.blockNumber = 10;
+        record.logIndex = 5;
+        vm.startPrank(SYSTEM);
+        guard.react(record);
+        record.topic1 = 100e8;
+        record.logIndex = 4;
+        guard.react(record);
+        record.blockNumber = 9;
+        record.logIndex = 50;
+        guard.react(record);
+        assertEq(guard.lastObservedPrice(), 130e8);
+        assertTrue(guard.takeProfitLatched());
+        record.blockNumber = 10;
+        record.logIndex = 6;
+        guard.react(record);
+        assertFalse(guard.takeProfitLatched());
+        record.blockNumber = 11;
+        record.logIndex = 0;
+        record.topic1 = 85e8;
+        guard.react(record);
+        guard.react(record);
+        vm.stopPrank();
+        assertTrue(guard.stopLossLatched());
+        assertEq(system.callbackRequests(), 2);
+    }
+
+    function testDistinctCronNumbersOnlyAndNoCatchUpForOldTicks() public {
+        IReactive.LogRecord memory older = cronLog();
+        IReactive.LogRecord memory newer = cronLog();
+        vm.startPrank(SYSTEM);
+        guard.react(newer);
+        guard.react(newer);
+        guard.react(older);
+        newer.data = hex"01";
+        guard.react(newer);
+        vm.stopPrank();
+        assertEq(system.callbackRequests(), 1);
+        newer = cronLog();
+        newer.topic1 = newer.blockNumber;
+        newer.data = "";
+        vm.prank(SYSTEM);
+        guard.react(newer);
+        assertEq(system.callbackRequests(), 2);
+    }
+
+    function testOppositeCrossingRearmsEvenWhenTransportIsUnavailable() public {
+        guard.forceCheck(130e8);
+        system.setFailCallbacks(true);
+        guard.forceCheck(85e8);
+        assertFalse(guard.takeProfitLatched());
+        assertEq(guard.pendingTakeProfitId(), 0);
+        assertEq(guard.pendingStopLossId(), 2);
+        system.setFailCallbacks(false);
+        guard.forceCheck(130e8);
+        assertEq(guard.pendingStopLossId(), 0);
+        assertEq(guard.pendingTakeProfitId(), 3);
+        assertEq(system.callbackRequests(), 2);
+    }
+
+    function testManualRecoveryReusesPendingIdButNotConfirmedAction() public {
+        guard.setVault(VAULT);
+        guard.setDcaEnabled(false);
+        guard.forceCheck(85e8);
+        guard.forceCheck(85e8);
+        assertEq(system.callbackRequests(), 2);
+        assertEq(guard.actionCounter(), 1);
+        vm.prank(SYSTEM);
+        guard.react(stopLossExecutedLog(1, 85e8, 2e8, 170e8));
+        guard.setThresholds(90e8, 120e8);
+        guard.forceCheck(85e8);
+        assertEq(system.callbackRequests(), 2);
+        assertTrue(guard.stopLossLatched());
+    }
+
+    function testOnlyExactReplayReceiptConfirmsPendingSale() public {
+        guard.setVault(VAULT);
+        guard.forceCheck(85e8);
+        IReactive.LogRecord memory record = stopLossExecutedLog(1, 85e8, 2e8, 170e8);
+        record.topic0 = uint256(keccak256("ActionIgnored(uint256,uint256)"));
+        record.data = abi.encode(uint256(1));
+        vm.startPrank(SYSTEM);
+        guard.react(record);
+        record.data = abi.encode(uint256(1), uint256(3));
+        guard.react(record);
+        record.data = abi.encode(uint256(2), uint256(2));
+        guard.react(record);
+        assertEq(guard.pendingStopLossId(), 1);
+        record.data = abi.encode(uint256(1), uint256(1));
+        guard.react(record);
+        vm.stopPrank();
+        assertTrue(guard.stopLossLatched());
+        assertEq(guard.pendingStopLossId(), 0);
+        assertEq(system.callbackRequests(), 1);
     }
 }

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.29;
 
 import { MockPriceFeed } from "./MockPriceFeed.sol";
+import { FullMath } from "./math/FullMath.sol";
 
 /// @title PiggyVault — destination-chain vault (Base Sepolia).
 /// @notice Holds the user's test position and executes the three automated
@@ -98,6 +99,11 @@ contract PiggyVault {
     uint256 public lastStopLossId;
     uint256 public lastTakeProfitId;
     uint256 public lastDcaId;
+    /// @notice Highest distinct DCA tick inspected by the breaker. Skipped
+    ///         delivery retries remain spendable, but cannot confirm a level
+    ///         shift multiple times using the same tick.
+    uint256 public lastDcaObservationId;
+    mapping(address => uint256[4]) private savedWatermarks;
     /// @notice Reference price for the DCA circuit breaker: the feed price
     ///         of the last executed DCA tick (0 before the first one). A
     ///         tick whose feed price deviates from it by more than
@@ -185,17 +191,16 @@ contract PiggyVault {
             emit ExecutorUpdated(executor_);
             return;
         }
+        if (executor != address(0)) {
+            savedWatermarks[executor] = [lastStopLossId, lastTakeProfitId, lastDcaId, lastDcaObservationId];
+        }
         executor = executor_;
-        // A fresh executor (e.g. a redeployed reactive + callback pair)
-        // numbers its actions from 1 again. Resetting the watermarks keeps
-        // those first actions from being misread as replays of the old
-        // executor's deliveries (Perch P4). The DCA breaker state belongs
-        // to the old executor's tick history too: a stale reference price
-        // (and a half-confirmed candidate) must not greet the new
-        // executor's first tick (fix-04, Perch round-3 H4).
-        lastStopLossId = 0;
-        lastTakeProfitId = 0;
-        lastDcaId = 0;
+        // A fresh executor starts at zero; restoring one must not reopen a spent id.
+        uint256[4] storage saved = savedWatermarks[executor_];
+        lastStopLossId = saved[0];
+        lastTakeProfitId = saved[1];
+        lastDcaId = saved[2];
+        lastDcaObservationId = saved[3];
         dcaReferencePrice = 0;
         dcaCandidatePrice = 0;
         dcaCandidateCount = 0;
@@ -280,7 +285,11 @@ contract PiggyVault {
             emit StopLossSkipped("no risk balance", actionId_, triggerPrice_);
             return;
         }
-        uint256 received = (sold * execPrice) / PRICE_SCALE;
+        (uint256 received, bool representable) = FullMath.tryMulDiv(sold, execPrice, PRICE_SCALE);
+        if (!representable || received > type(uint256).max - safeBalance) {
+            emit StopLossSkipped("safe balance would overflow", actionId_, triggerPrice_);
+            return;
+        }
         // A sale that yields nothing must not clear the position: at a very
         // low execution price the whole position can round to zero proceeds,
         // and zeroing it for zero income would burn it (mirror of the
@@ -311,9 +320,7 @@ contract PiggyVault {
             emit ActionIgnored(actionId_, lastTakeProfitId);
             return;
         }
-        // Defence in depth (batch A, item 6): a zero take-profit threshold
-        // can never be reached by a real price, so the re-check below would
-        // always skip with a misleading reason. Name it.
+        // A zero take-profit line would authorize a sale at any nonzero price.
         if (takeProfitThreshold_ == 0) {
             emit TakeProfitSkipped("zero take-profit threshold", actionId_, triggerPrice_);
             return;
@@ -336,7 +343,9 @@ contract PiggyVault {
             );
             return;
         }
-        uint256 sold = (riskBalance * TAKE_PROFIT_BPS) / 10000;
+        // TAKE_PROFIT_BPS is fixed at 5000: division avoids overflowing the
+        // intermediate product even when the half-position fits uint256.
+        uint256 sold = riskBalance / 2;
         if (sold == 0) {
             if (riskBalance == 0) {
                 emit TakeProfitSkipped("no risk balance", actionId_, triggerPrice_);
@@ -346,7 +355,11 @@ contract PiggyVault {
             // instead of skipping forever and locking the dust (Perch P18).
             sold = riskBalance;
         }
-        uint256 received = (sold * execPrice) / PRICE_SCALE;
+        (uint256 received, bool representable) = FullMath.tryMulDiv(sold, execPrice, PRICE_SCALE);
+        if (!representable || received > type(uint256).max - safeBalance) {
+            emit TakeProfitSkipped("safe balance would overflow", actionId_, triggerPrice_);
+            return;
+        }
         // A sale that yields nothing must not clear the position: at a
         // very low execution price the dust remainder rounds to zero
         // proceeds, and zeroing the position for zero income would burn
@@ -367,17 +380,28 @@ contract PiggyVault {
     ///         price jumped far from the reference level and the jump has
     ///         not been confirmed yet, so a routine shortfall never fails
     ///         a callback.
-    function executeDCA(uint256 actionId_) external onlyExecutor {
+    /// @param stopLossThreshold_ Lower edge of the request's strategy band.
+    /// @param takeProfitThreshold_ Upper edge of the request's strategy band.
+    /// @dev Re-check the current destination price because a previously
+    ///      requested Cron buy can arrive after an exit request or price move.
+    function executeDCA(uint256 stopLossThreshold_, uint256 takeProfitThreshold_, uint256 actionId_)
+        external
+        onlyExecutor
+    {
         if (actionId_ <= lastDcaId) {
             emit ActionIgnored(actionId_, lastDcaId);
             return;
         }
+        if (stopLossThreshold_ == 0 || stopLossThreshold_ >= takeProfitThreshold_) {
+            _skipDcaTick("invalid strategy band", actionId_);
+            return;
+        }
         if (paused) {
-            emit DcaSkipped("vault paused", actionId_, safeBalance);
+            _skipDcaTick("vault paused", actionId_);
             return;
         }
         if (safeBalance < dcaAmount) {
-            emit DcaSkipped("insufficient safe balance", actionId_, safeBalance);
+            _skipDcaTick("insufficient safe balance", actionId_);
             return;
         }
         uint256 price = priceFeed.latestPrice();
@@ -385,7 +409,20 @@ contract PiggyVault {
         // pushPrice), but the vault still refuses to divide by zero — as a
         // skip, not a revert, so the callback itself never fails (Perch P3).
         if (price == 0) {
-            emit DcaSkipped("zero price", actionId_, safeBalance);
+            _skipDcaTick("zero price", actionId_);
+            return;
+        }
+        if (price <= stopLossThreshold_ || price >= takeProfitThreshold_) {
+            _skipDcaTick("price outside strategy band", actionId_);
+            return;
+        }
+        (uint256 bought, bool representable) = FullMath.tryMulDiv(dcaAmount, PRICE_SCALE, price);
+        if (!representable || bought > type(uint256).max - riskBalance) {
+            _skipDcaTick("risk balance would overflow", actionId_);
+            return;
+        }
+        if (bought == 0) {
+            _skipDcaTick("price too high: buys zero", actionId_);
             return;
         }
         // Circuit breaker (review PG-N3, redesigned in fix-04 per Perch
@@ -400,13 +437,15 @@ contract PiggyVault {
         // level. A tick back near the reference clears the candidate, so
         // the confirming ticks must be consecutive.
         if (_deviatesTooFar(price, dcaReferencePrice)) {
-            if (dcaCandidatePrice != 0 && !_deviatesTooFar(price, dcaCandidatePrice)) {
-                dcaCandidateCount += 1;
-            } else {
-                // First far tick, or a tick far from the candidate too:
-                // (re)start the confirmation at this price.
-                dcaCandidatePrice = price;
-                dcaCandidateCount = 1;
+            if (actionId_ > lastDcaObservationId) {
+                lastDcaObservationId = actionId_;
+                if (dcaCandidatePrice != 0 && !_deviatesTooFar(price, dcaCandidatePrice)) {
+                    dcaCandidateCount += 1;
+                } else {
+                    // Only a distinct, newer tick can confirm a level shift.
+                    dcaCandidatePrice = price;
+                    dcaCandidateCount = 1;
+                }
             }
             if (dcaCandidateCount < DCA_CONFIRMATION_TICKS) {
                 emit DcaSkipped("price moved too far since last DCA", actionId_, safeBalance);
@@ -414,7 +453,6 @@ contract PiggyVault {
             }
             // Confirmed level shift: adopt the candidate and fall through
             // so this tick trades at the new level.
-            dcaReferencePrice = dcaCandidatePrice;
             dcaCandidatePrice = 0;
             dcaCandidateCount = 0;
         } else {
@@ -422,18 +460,21 @@ contract PiggyVault {
             dcaCandidatePrice = 0;
             dcaCandidateCount = 0;
         }
-        uint256 bought = (dcaAmount * PRICE_SCALE) / price;
-        if (bought == 0) {
-            // Extreme price: the fixed amount buys nothing after rounding.
-            // Skip without charging — never spend the full amount for zero.
-            emit DcaSkipped("price too high: buys zero", actionId_, safeBalance);
-            return;
-        }
+        if (actionId_ > lastDcaObservationId) lastDcaObservationId = actionId_;
         lastDcaId = actionId_;
         dcaReferencePrice = price;
         safeBalance -= dcaAmount;
         riskBalance += bought;
         emit DcaExecuted(actionId_, price, dcaAmount, bought);
+    }
+
+    function _skipDcaTick(string memory reason, uint256 actionId_) internal {
+        if (dcaReferencePrice != 0 && actionId_ > lastDcaObservationId) {
+            lastDcaObservationId = actionId_;
+            dcaCandidatePrice = 0;
+            dcaCandidateCount = 0;
+        }
+        emit DcaSkipped(reason, actionId_, safeBalance);
     }
 
     /// @dev True when `price_` differs from `reference_` by more than
@@ -442,6 +483,8 @@ contract PiggyVault {
     function _deviatesTooFar(uint256 price_, uint256 reference_) internal pure returns (bool) {
         if (reference_ == 0) return false;
         uint256 diff = price_ > reference_ ? price_ - reference_ : reference_ - price_;
-        return diff * 10000 > reference_ * MAX_PRICE_DEVIATION_BPS;
+        // MAX_PRICE_DEVIATION_BPS is fixed at 2000 / 10000 == 1 / 5.
+        // For integer diff, diff * 5 > reference is exactly diff > floor(ref/5).
+        return diff > reference_ / 5;
     }
 }

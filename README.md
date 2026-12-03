@@ -123,12 +123,12 @@ Deploys `PiggyGuardCallback` and calls `vault.setExecutor(callback)`. Prints the
 
 ```bash
 # Lasna (chain 5318007)
-REACTIVE=<from step 2> CALLBACK=<from step 3> \
+REACTIVE=<from step 2> CALLBACK=<from step 3> VAULT=<from step 1> \
 forge script script/Deploy.s.sol:WireUpReactive \
   --rpc-url $LASNA_RPC --broadcast
 ```
 
-Calls `reactive.setCallback(callback)`. The loop is now wired end-to-end.
+Calls `reactive.setCallback(callback)` and `reactive.setVault(vault)`, including the five vault-result subscriptions. The loop is now wired end-to-end.
 
 ## Run the demo (seed + first price)
 

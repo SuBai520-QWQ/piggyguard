@@ -39,6 +39,26 @@ contract PiggyGuardCallbackTest is Test {
         callback.executeStopLoss(REACTIVE, 85_00000000, 90_00000000, 1);
     }
 
+    function testAudit_AllActionsRejectNonProxyEvenWithCorrectSender() public {
+        bytes memory expected =
+            abi.encodeWithSelector(AbstractPayer.NotAuthorized.selector, address(this), PROXY);
+        vm.expectRevert(expected);
+        callback.executeTakeProfit(REACTIVE, 130_00000000, 120_00000000, 1);
+        vm.expectRevert(expected);
+        callback.executeDCA(REACTIVE, 90_00000000, 120_00000000, 1);
+        assertEq(vault.riskBalance(), 2_00000000);
+        assertEq(vault.safeBalance(), 100_00000000);
+    }
+
+    function testAudit_DcaForwardingRechecksBandAtDestination() public {
+        feed.pushPrice(85_00000000);
+        vm.prank(PROXY);
+        callback.executeDCA(REACTIVE, 90_00000000, 120_00000000, 1);
+        assertEq(vault.riskBalance(), 2_00000000);
+        assertEq(vault.safeBalance(), 100_00000000);
+        assertEq(vault.lastDcaId(), 0);
+    }
+
     function testWrongReactiveSenderRevertsForAllActions() public {
         bytes memory expected = abi.encodeWithSelector(
             AbstractCallback.CallbackNotAuthorized.selector, STRANGER, REACTIVE
@@ -54,7 +74,7 @@ contract PiggyGuardCallbackTest is Test {
 
         vm.expectRevert(expected);
         vm.prank(PROXY);
-        callback.executeDCA(STRANGER, 1);
+        callback.executeDCA(STRANGER, 90_00000000, 120_00000000, 1);
     }
 
     // ---- forwarding: each action really changes vault state ----
@@ -83,7 +103,7 @@ contract PiggyGuardCallbackTest is Test {
 
     function testDcaForwardsToVault() public {
         vm.prank(PROXY);
-        callback.executeDCA(REACTIVE, 1);
+        callback.executeDCA(REACTIVE, 90_00000000, 120_00000000, 1);
 
         assertEq(vault.safeBalance(), 90_00000000); // spent $10
         assertEq(vault.riskBalance(), 2_10000000); // bought 0.1 at $100

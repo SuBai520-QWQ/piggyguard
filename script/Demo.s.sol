@@ -22,6 +22,7 @@ import { PiggyGuardCallback } from "../src/PiggyGuardCallback.sol";
 ///      operator match each hash to its step.
 contract Demo is Script {
     function run() external {
+        require(block.chainid == 84532, "Base Sepolia only");
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         address vaultAddr = vm.envAddress("VAULT");
         address feedAddr = vm.envAddress("PRICE_FEED");
@@ -45,12 +46,18 @@ contract Demo is Script {
         );
         require(vault.owner() == deployer, "vault.owner() != the PRIVATE_KEY deployer");
         require(feed.owner() == deployer, "feed.owner() != the PRIVATE_KEY deployer");
+        require(address(vault.priceFeed()) == feedAddr, "vault.priceFeed() != PRICE_FEED");
+        require(
+            address(PiggyGuardCallback(payable(expectedCallback)).vault()) == vaultAddr, "callback.vault() != VAULT"
+        );
         // 8-decimal fixed point, not dollars: a bare `85` would mean
-        // $0.00000085 and would never cross the stop-loss line.
+        // $0.00000085, not the intended $85.
         require(
             demoPrice >= 1e8,
             "DEMO_PRICE must be >= 1e8 (8-decimal fixed point: 1e8 == $1.00)"
         );
+        require(riskAmount != 0 && safeAmount != 0, "demo funding amount is zero");
+        require(!vault.paused(), "vault is paused");
 
         // Preflight (stage-3 optimisation): surface the callback proxy
         // reserve so a drained reserve is visible BEFORE the run instead of

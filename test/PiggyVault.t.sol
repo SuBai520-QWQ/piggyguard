@@ -2,6 +2,7 @@
 pragma solidity ^0.8.29;
 
 import { Test } from "forge-std/Test.sol";
+import {stdError} from "forge-std/StdError.sol";
 import { MockPriceFeed } from "../src/MockPriceFeed.sol";
 import { PiggyVault } from "../src/PiggyVault.sol";
 
@@ -49,7 +50,7 @@ contract PiggyVaultTest is Test {
 
     function testDcaBuysAtFeedPrice() public {
         vm.prank(executor);
-        vault.executeDCA(1);
+        vault.executeDCA(1, type(uint256).max, 1);
         // $10 at $100 buys 0.1 risk units; safe drops by $10.
         assertEq(vault.safeBalance(), 90_00000000);
         assertEq(vault.riskBalance(), 2_10000000);
@@ -58,7 +59,7 @@ contract PiggyVaultTest is Test {
     function testDcaSkipsWhenSafeBalanceTooLow() public {
         vault.withdrawSafe(95_00000000); // leave $5 < $10 DCA amount
         vm.prank(executor);
-        vault.executeDCA(1); // must not revert
+        vault.executeDCA(1, type(uint256).max, 1); // must not revert
         assertEq(vault.safeBalance(), 5_00000000);
         assertEq(vault.riskBalance(), 2_00000000);
     }
@@ -192,7 +193,7 @@ contract PiggyVaultTest is Test {
 
     function testOutOfOrderSameTypeActionIdIsIgnored() public {
         vm.prank(executor);
-        vault.executeDCA(2); // newest DCA executes
+        vault.executeDCA(1, type(uint256).max, 2); // newest DCA executes
         assertEq(vault.safeBalance(), 90_00000000);
         uint256 riskAfterFirst = vault.riskBalance();
         assertEq(vault.lastDcaId(), 2);
@@ -201,7 +202,7 @@ contract PiggyVaultTest is Test {
         vm.expectEmit(false, false, false, true, address(vault));
         emit ActionIgnored(1, 2);
         vm.prank(executor);
-        vault.executeDCA(1);
+        vault.executeDCA(1, type(uint256).max, 1);
         assertEq(vault.safeBalance(), 90_00000000);
         assertEq(vault.riskBalance(), riskAfterFirst);
         assertEq(vault.lastDcaId(), 2);
@@ -233,7 +234,7 @@ contract PiggyVaultTest is Test {
         broke.fundRisk(2_00000000); // position, but no safe balance
 
         vm.prank(executor);
-        broke.executeDCA(5); // skips: insufficient safe balance
+        broke.executeDCA(1, type(uint256).max, 5); // skips: insufficient safe balance
         assertEq(broke.lastDcaId(), 0); // skip consumed nothing
 
         broke.fundSafe(100_00000000);
@@ -260,7 +261,7 @@ contract PiggyVaultTest is Test {
 
         // The redeployed pair numbers from 1 again — and it works.
         vm.prank(newExecutor);
-        vault.executeDCA(1);
+        vault.executeDCA(1, type(uint256).max, 1);
         assertEq(vault.lastDcaId(), 1);
         assertEq(vault.safeBalance(), 250_00000000); // 260 - 10 DCA spend
     }
@@ -270,7 +271,7 @@ contract PiggyVaultTest is Test {
     ///         valid again and a re-delivered take-profit sells twice.
     function testSetExecutorSameAddressKeepsState() public {
         vm.prank(executor);
-        vault.executeDCA(3); // executes at $100: watermark + DCA reference set
+        vault.executeDCA(1, type(uint256).max, 3); // executes at $100: watermark + DCA reference set
         assertEq(vault.lastDcaId(), 3);
         assertEq(vault.dcaReferencePrice(), 100_00000000);
 
@@ -404,7 +405,7 @@ contract PiggyVaultTest is Test {
         vm.expectEmit(false, false, false, true, address(moonVault));
         emit DcaSkipped("price too high: buys zero", 1, 100_00000000);
         vm.prank(executor);
-        moonVault.executeDCA(1); // must not revert, must not charge
+        moonVault.executeDCA(1, type(uint256).max, 1); // must not revert, must not charge
         assertEq(moonVault.safeBalance(), 100_00000000); // full amount kept
         assertEq(moonVault.riskBalance(), 0);
     }
@@ -417,7 +418,7 @@ contract PiggyVaultTest is Test {
 
     function testDcaCircuitBreakerRequiresThreeConfirmingTicks() public {
         vm.prank(executor);
-        vault.executeDCA(1); // at $100: executes, reference = $100
+        vault.executeDCA(1, type(uint256).max, 1); // at $100: executes, reference = $100
         assertEq(vault.riskBalance(), 2_10000000);
         assertEq(vault.dcaReferencePrice(), 100_00000000);
 
@@ -427,7 +428,7 @@ contract PiggyVaultTest is Test {
         vm.expectEmit(false, false, false, true, address(vault));
         emit DcaSkipped("price moved too far since last DCA", 2, 90_00000000);
         vm.prank(executor);
-        vault.executeDCA(2);
+        vault.executeDCA(1, type(uint256).max, 2);
         assertEq(vault.safeBalance(), 90_00000000); // not charged
         assertEq(vault.riskBalance(), 2_10000000);
         assertEq(vault.dcaReferencePrice(), 100_00000000); // NOT re-baselined
@@ -437,7 +438,7 @@ contract PiggyVaultTest is Test {
 
         // Tick 2 at the new level: still only confirming.
         vm.prank(executor);
-        vault.executeDCA(3);
+        vault.executeDCA(1, type(uint256).max, 3);
         assertEq(vault.safeBalance(), 90_00000000);
         assertEq(vault.dcaReferencePrice(), 100_00000000);
         assertEq(vault.dcaCandidateCount(), 2);
@@ -445,7 +446,7 @@ contract PiggyVaultTest is Test {
         // Tick 3 at the new level: confirmation complete — the candidate
         // becomes the reference and THIS tick buys at $60.
         vm.prank(executor);
-        vault.executeDCA(4);
+        vault.executeDCA(1, type(uint256).max, 4);
         assertEq(vault.dcaReferencePrice(), 60_00000000);
         assertEq(vault.dcaCandidatePrice(), 0);
         assertEq(vault.dcaCandidateCount(), 0);
@@ -456,7 +457,7 @@ contract PiggyVaultTest is Test {
 
         // Tick 4: business as usual at the confirmed level.
         vm.prank(executor);
-        vault.executeDCA(5);
+        vault.executeDCA(1, type(uint256).max, 5);
         assertEq(vault.safeBalance(), 70_00000000);
         assertEq(vault.riskBalance(), 2_10000000 + 2 * 16666666);
     }
@@ -465,16 +466,16 @@ contract PiggyVaultTest is Test {
     ///         candidate: the confirming ticks must be consecutive.
     function testDcaCandidateClearsWhenPriceReturnsToReference() public {
         vm.prank(executor);
-        vault.executeDCA(1); // reference = $100
+        vault.executeDCA(1, type(uint256).max, 1); // reference = $100
 
         feed.pushPrice(60_00000000); // crash: candidate opens
         vm.prank(executor);
-        vault.executeDCA(2); // skipped, candidate count 1
+        vault.executeDCA(1, type(uint256).max, 2); // skipped, candidate count 1
         assertEq(vault.dcaCandidateCount(), 1);
 
         feed.pushPrice(100_00000000); // back at the reference level
         vm.prank(executor);
-        vault.executeDCA(3); // trades normally at $100...
+        vault.executeDCA(1, type(uint256).max, 3); // trades normally at $100...
         assertEq(vault.safeBalance(), 80_00000000);
         assertEq(vault.dcaCandidatePrice(), 0); // ...and the candidate is gone
         assertEq(vault.dcaCandidateCount(), 0);
@@ -482,9 +483,382 @@ contract PiggyVaultTest is Test {
         // A later crash starts the confirmation from scratch.
         feed.pushPrice(60_00000000);
         vm.prank(executor);
-        vault.executeDCA(4); // skipped again — count restarted at 1
+        vault.executeDCA(1, type(uint256).max, 4); // skipped again — count restarted at 1
         assertEq(vault.safeBalance(), 80_00000000);
         assertEq(vault.dcaCandidateCount(), 1);
+    }
+
+    // Audit regressions: these assert the intended behavior, so the original
+    // implementation fails them before the corresponding fixes are applied.
+    function testAudit_DelayedDcaCannotReopenStoppedPosition() public {
+        // A Cron buy was requested before this stop-loss, but arrives late.
+        feed.pushPrice(85_00000000);
+        vm.prank(executor);
+        vault.executeStopLoss(85_00000000, 90_00000000, 2);
+        assertEq(vault.riskBalance(), 0);
+        uint256 safeAfterExit = vault.safeBalance();
+        vm.prank(executor);
+        vault.executeDCA(90_00000000, 120_00000000, 1);
+        assertEq(vault.riskBalance(), 0);
+        assertEq(vault.safeBalance(), safeAfterExit);
+        assertEq(vault.lastDcaId(), 0);
+    }
+
+    function testAudit_DuplicateSkippedTickCannotConfirmLevelShift() public {
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 1);
+        feed.pushPrice(60_00000000);
+        for (uint256 i = 0; i < 3; i++) {
+            vm.prank(executor);
+            vault.executeDCA(1, type(uint256).max, 2);
+        }
+        assertEq(vault.safeBalance(), 90_00000000);
+        assertEq(vault.dcaCandidateCount(), 1);
+        assertEq(vault.dcaReferencePrice(), 100_00000000);
+    }
+
+    function testAudit_UnbuyablePriceDoesNotRebaselineBreaker() public {
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 1);
+        feed.pushPrice(20_000_000_000_00000000);
+        for (uint256 i = 2; i <= 4; i++) {
+            vm.prank(executor);
+            vault.executeDCA(1, type(uint256).max, i);
+        }
+        assertEq(vault.safeBalance(), 90_00000000);
+        assertEq(vault.dcaReferencePrice(), 100_00000000);
+    }
+
+    function testAudit_TakeProfitHandlesRepresentableLargeResult() public {
+        MockPriceFeed unitFeed = new MockPriceFeed(1e8);
+        PiggyVault large = new PiggyVault(address(unitFeed), 1);
+        large.setExecutor(executor);
+        large.fundRisk(type(uint256).max);
+        vm.prank(executor);
+        large.executeTakeProfit(1e8, 1e8, 1);
+        assertEq(large.safeBalance(), type(uint256).max / 2);
+        assertEq(large.riskBalance(), type(uint256).max - type(uint256).max / 2);
+    }
+
+    function testAudit_StopLossHandlesRepresentableLargeResult() public {
+        MockPriceFeed unitFeed = new MockPriceFeed(1e8);
+        PiggyVault large = new PiggyVault(address(unitFeed), 1);
+        large.setExecutor(executor);
+        large.fundRisk(type(uint256).max);
+        vm.prank(executor);
+        large.executeStopLoss(1e8, 1e8, 1);
+        assertEq(large.safeBalance(), type(uint256).max);
+        assertEq(large.riskBalance(), 0);
+    }
+
+    function testAudit_DcaHandlesRepresentableLargeResult() public {
+        MockPriceFeed unitFeed = new MockPriceFeed(1e8);
+        PiggyVault large = new PiggyVault(address(unitFeed), type(uint256).max);
+        large.setExecutor(executor);
+        large.fundSafe(type(uint256).max);
+        vm.prank(executor);
+        large.executeDCA(1, type(uint256).max, 1);
+        assertEq(large.riskBalance(), type(uint256).max);
+        assertEq(large.safeBalance(), 0);
+    }
+
+    function testAudit_ExtremePriceSkipsWithoutArithmeticPanic() public {
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 1);
+        feed.pushPrice(type(uint256).max - 1);
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 2);
+        assertEq(vault.safeBalance(), 90_00000000);
+        assertEq(vault.dcaReferencePrice(), 100_00000000);
+    }
+
+    function testAudit_DcaRejectsBandEdgesAndMalformedBand() public {
+        uint256[5] memory lower = [uint256(0), 120_00000000, 100_00000000, 100_00000000, 90_00000000];
+        uint256[5] memory upper = [uint256(120_00000000), 90_00000000, 100_00000000, 120_00000000, 100_00000000];
+        for (uint256 i = 0; i < lower.length; i++) {
+            vm.prank(executor);
+            vault.executeDCA(lower[i], upper[i], 1);
+            assertEq(vault.safeBalance(), 100_00000000);
+            assertEq(vault.riskBalance(), 2_00000000);
+            assertEq(vault.lastDcaId(), 0);
+            assertEq(vault.lastDcaObservationId(), 0);
+        }
+        // The skipped delivery remains eligible once the price is in band.
+        vm.prank(executor);
+        vault.executeDCA(90_00000000, 120_00000000, 1);
+        assertEq(vault.lastDcaId(), 1);
+        assertEq(vault.safeBalance(), 90_00000000);
+    }
+
+    function testAudit_SaleOutputOverflowSkipsAndPreservesWithdrawablePosition() public {
+        PiggyVault large = new PiggyVault(address(feed), 1);
+        large.setExecutor(executor);
+        large.fundRisk(type(uint256).max);
+        vm.prank(executor);
+        large.executeStopLoss(100_00000000, 100_00000000, 1);
+        assertEq(large.riskBalance(), type(uint256).max);
+        assertEq(large.safeBalance(), 0);
+        assertEq(large.lastStopLossId(), 0);
+        vm.prank(executor);
+        large.executeTakeProfit(100_00000000, 100_00000000, 2);
+        assertEq(large.riskBalance(), type(uint256).max);
+        assertEq(large.lastTakeProfitId(), 0);
+        large.withdrawRisk(type(uint256).max);
+        assertEq(large.riskBalance(), 0);
+    }
+
+    function testAudit_SaleDestinationBalanceOverflowSkipsWithoutBurningIds() public {
+        MockPriceFeed unitFeed = new MockPriceFeed(1e8);
+        PiggyVault large = new PiggyVault(address(unitFeed), 1);
+        large.setExecutor(executor);
+        large.fundSafe(type(uint256).max);
+        large.fundRisk(2);
+        vm.prank(executor);
+        large.executeStopLoss(1e8, 1e8, 1);
+        vm.prank(executor);
+        large.executeTakeProfit(1e8, 1e8, 2);
+        assertEq(large.riskBalance(), 2);
+        assertEq(large.safeBalance(), type(uint256).max);
+        assertEq(large.lastStopLossId(), 0);
+        assertEq(large.lastTakeProfitId(), 0);
+        large.withdrawSafe(2);
+        vm.prank(executor);
+        large.executeStopLoss(1e8, 1e8, 1);
+        assertEq(large.riskBalance(), 0);
+        assertEq(large.safeBalance(), type(uint256).max);
+        assertEq(large.lastStopLossId(), 1);
+    }
+
+    function testAudit_DcaOutputOverflowAndDestinationOverflowPreserveState() public {
+        MockPriceFeed tinyFeed = new MockPriceFeed(2);
+        PiggyVault large = new PiggyVault(address(tinyFeed), type(uint256).max);
+        large.setExecutor(executor);
+        large.fundSafe(type(uint256).max);
+        vm.prank(executor);
+        large.executeDCA(1, 3, 1);
+        assertEq(large.safeBalance(), type(uint256).max);
+        assertEq(large.riskBalance(), 0);
+        assertEq(large.dcaReferencePrice(), 0);
+        assertEq(large.lastDcaId(), 0);
+
+        large.setDcaAmount(1);
+        large.fundRisk(type(uint256).max);
+        vm.prank(executor);
+        large.executeDCA(1, 3, 1);
+        assertEq(large.safeBalance(), type(uint256).max);
+        assertEq(large.riskBalance(), type(uint256).max);
+        assertEq(large.dcaReferencePrice(), 0);
+        assertEq(large.lastDcaObservationId(), 0);
+        large.withdrawRisk(type(uint256).max);
+        vm.prank(executor);
+        large.executeDCA(1, 3, 1);
+        assertEq(large.riskBalance(), 50_000000);
+        assertEq(large.safeBalance(), type(uint256).max - 1);
+    }
+
+    function testAudit_DcaSkippedReplayCanTradeAfterReferencePriceReturns() public {
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 1);
+        feed.pushPrice(60_00000000);
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 2);
+        feed.pushPrice(100_00000000);
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 2);
+        assertEq(vault.safeBalance(), 80_00000000);
+        assertEq(vault.lastDcaId(), 2);
+        assertEq(vault.dcaCandidateCount(), 0);
+    }
+
+    function testAudit_DcaDeviationComparisonHandlesLargeReference() public {
+        MockPriceFeed hugeFeed = new MockPriceFeed(type(uint256).max / 2);
+        PiggyVault large = new PiggyVault(address(hugeFeed), type(uint256).max);
+        large.setExecutor(executor);
+        large.fundSafe(type(uint256).max);
+        vm.prank(executor);
+        large.executeDCA(1, type(uint256).max, 1);
+        assertEq(large.dcaReferencePrice(), type(uint256).max / 2);
+        large.fundSafe(type(uint256).max);
+        hugeFeed.pushPrice(type(uint256).max - 1);
+        vm.prank(executor);
+        large.executeDCA(1, type(uint256).max, 2);
+        assertEq(large.dcaReferencePrice(), type(uint256).max / 2);
+        assertEq(large.dcaCandidateCount(), 1);
+        assertEq(large.safeBalance(), type(uint256).max);
+    }
+
+    function testAudit_DeviationBoundaryAndFixedSliceRounding() public {
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 1);
+        feed.pushPrice(80_00000000); // exactly -20% remains eligible
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 2);
+        assertEq(vault.safeBalance(), 80_00000000);
+        assertEq(vault.dcaReferencePrice(), 80_00000000);
+        feed.pushPrice(63_99999999); // one 8-decimal unit beyond -20%
+        vm.prank(executor);
+        vault.executeDCA(1, type(uint256).max, 3);
+        assertEq(vault.safeBalance(), 80_00000000);
+        assertEq(vault.dcaCandidateCount(), 1);
+
+        // At $3 a $10 slice buys floor(10e8 * 1e8 / 3e8).
+        MockPriceFeed threeFeed = new MockPriceFeed(3e8);
+        PiggyVault slices = new PiggyVault(address(threeFeed), 10e8);
+        slices.setExecutor(executor);
+        slices.fundSafe(20e8);
+        vm.prank(executor);
+        slices.executeDCA(1e8, 4e8, 1);
+        vm.prank(executor);
+        slices.executeDCA(1e8, 4e8, 2);
+        assertEq(slices.safeBalance(), 0);
+        assertEq(slices.riskBalance(), 666666666);
+        vm.prank(executor);
+        slices.executeDCA(1e8, 4e8, 3);
+        assertEq(slices.riskBalance(), 666666666);
+    }
+
+    function testAudit_ZeroFeedDefensesSkipWithoutConsumingActionIds() public {
+        vm.mockCall(address(feed), abi.encodeWithSignature("latestPrice()"), abi.encode(0));
+        vm.prank(executor);
+        vault.executeStopLoss(85_00000000, 90_00000000, 1);
+        vm.prank(executor);
+        vault.executeTakeProfit(130_00000000, 120_00000000, 2);
+        vm.prank(executor);
+        vault.executeDCA(90_00000000, 120_00000000, 3);
+        assertEq(vault.riskBalance(), 2_00000000);
+        assertEq(vault.safeBalance(), 100_00000000);
+        assertEq(vault.lastStopLossId(), 0);
+        assertEq(vault.lastTakeProfitId(), 0);
+        assertEq(vault.lastDcaId(), 0);
+    }
+
+    function testAudit_AllOwnerAndExecutorEntrypointsRejectStrangers() public {
+        bytes[] memory ownerCalls = new bytes[](8);
+        ownerCalls[0] = abi.encodeCall(PiggyVault.fundRisk, (1));
+        ownerCalls[1] = abi.encodeCall(PiggyVault.fundSafe, (1));
+        ownerCalls[2] = abi.encodeCall(PiggyVault.withdrawRisk, (1));
+        ownerCalls[3] = abi.encodeCall(PiggyVault.withdrawSafe, (1));
+        ownerCalls[4] = abi.encodeCall(PiggyVault.setExecutor, (address(1)));
+        ownerCalls[5] = abi.encodeCall(PiggyVault.setDcaAmount, (1));
+        ownerCalls[6] = abi.encodeCall(PiggyVault.pause, ());
+        ownerCalls[7] = abi.encodeCall(PiggyVault.unpause, ());
+        for (uint256 i = 0; i < ownerCalls.length; i++) {
+            vm.prank(address(0xBAD));
+            (bool ok, bytes memory reason) = address(vault).call(ownerCalls[i]);
+            assertFalse(ok);
+            assertEq(reason, abi.encodeWithSelector(PiggyVault.NotOwner.selector, address(0xBAD)));
+        }
+        vm.expectRevert(abi.encodeWithSelector(PiggyVault.NotExecutor.selector, address(this)));
+        vault.executeTakeProfit(100_00000000, 100_00000000, 1);
+        vm.expectRevert(abi.encodeWithSelector(PiggyVault.NotExecutor.selector, address(this)));
+        vault.executeDCA(90_00000000, 120_00000000, 1);
+    }
+
+    function testBreakInCandidateTicksRequiresThreeFreshObservations() public {
+        vm.startPrank(executor);
+        vault.executeDCA(1, 200e8, 1);
+        vm.stopPrank();
+        feed.pushPrice(60e8);
+        vm.startPrank(executor);
+        vault.executeDCA(1, 200e8, 2);
+        vault.executeDCA(1, 200e8, 3);
+        vault.executeDCA(70e8, 200e8, 2);
+        assertEq(vault.dcaCandidateCount(), 2, "older blocked delivery cannot erase newer progress");
+        vault.executeDCA(70e8, 200e8, 4);
+        assertEq(vault.dcaCandidateCount(), 0);
+        assertEq(vault.dcaCandidatePrice(), 0);
+        vault.executeDCA(1, 200e8, 3);
+        vault.executeDCA(1, 200e8, 5);
+        vault.executeDCA(1, 200e8, 6);
+        assertEq(vault.dcaCandidateCount(), 2);
+        assertEq(vault.safeBalance(), 90e8);
+        vault.executeDCA(1, 200e8, 7);
+        vm.stopPrank();
+        assertEq(vault.safeBalance(), 80e8);
+        assertEq(vault.riskBalance(), 2.1e8 + 16666666);
+        assertEq(vault.dcaReferencePrice(), 60e8);
+    }
+
+    function testReturningExecutorRestoresSpentIds() public {
+        vm.prank(executor);
+        vault.executeDCA(90e8, 120e8, 1);
+        feed.pushPrice(130e8);
+        vm.prank(executor);
+        vault.executeTakeProfit(130e8, 120e8, 2);
+        vault.setExecutor(address(0xBEEF2));
+        assertEq(vault.lastTakeProfitId(), 0);
+        vault.setExecutor(executor);
+        assertEq(vault.lastDcaObservationId(), 1);
+        assertEq(vault.lastDcaId(), 1);
+        assertEq(vault.lastTakeProfitId(), 2);
+        vm.prank(executor);
+        vault.executeTakeProfit(130e8, 120e8, 2);
+        assertEq(vault.riskBalance(), 1.05e8);
+        assertEq(vault.safeBalance(), 226.5e8);
+    }
+
+    function testBlockedTickPrecedesNewCandidateEvenIfOlderTicksArriveLate() public {
+        vm.prank(executor);
+        vault.executeDCA(1, 200e8, 1);
+        feed.pushPrice(60e8);
+        vm.startPrank(executor);
+        vault.executeDCA(70e8, 200e8, 4);
+        vault.executeDCA(1, 200e8, 2);
+        vault.executeDCA(1, 200e8, 3);
+        vault.executeDCA(1, 200e8, 5);
+        assertEq(vault.dcaCandidateCount(), 1);
+        assertEq(vault.safeBalance(), 90e8);
+        vault.executeDCA(1, 200e8, 6);
+        vault.executeDCA(1, 200e8, 7);
+        vm.stopPrank();
+        assertEq(vault.lastDcaId(), 7);
+        assertEq(vault.safeBalance(), 80e8);
+        assertEq(vault.riskBalance(), 2.1e8 + 16666666);
+    }
+
+    function testFuzz_OwnerLedgerRoundTripWhenPaused(uint128 riskUnits, uint128 safeUnits) public {
+        vm.assume(riskUnits != 0 && safeUnits != 0);
+        vault.pause();
+        vault.fundRisk(riskUnits);
+        vault.fundSafe(safeUnits);
+        assertEq(vault.riskBalance(), 2e8 + uint256(riskUnits));
+        assertEq(vault.safeBalance(), 100e8 + uint256(safeUnits));
+        vault.withdrawRisk(riskUnits);
+        vault.withdrawSafe(safeUnits);
+        assertEq(vault.riskBalance(), 2e8);
+        assertEq(vault.safeBalance(), 100e8);
+    }
+
+    function testRejectedLedgerEntriesLeaveBothBalancesWithdrawable() public {
+        vm.expectRevert(PiggyVault.ZeroAmount.selector);
+        vault.fundSafe(0);
+        vm.expectRevert(PiggyVault.ZeroAmount.selector);
+        vault.withdrawSafe(0);
+        vm.expectRevert(abi.encodeWithSelector(PiggyVault.InsufficientBalance.selector, 2e8 + 1, 2e8));
+        vault.withdrawRisk(2e8 + 1);
+        vm.expectRevert(stdError.arithmeticError);
+        vault.fundRisk(type(uint256).max);
+        vm.expectRevert(stdError.arithmeticError);
+        vault.fundSafe(type(uint256).max);
+        vault.withdrawRisk(2e8);
+        vault.withdrawSafe(100e8);
+        assertEq(vault.riskBalance(), 0);
+        assertEq(vault.safeBalance(), 0);
+    }
+
+    function testZeroSaleLimitsAndZeroStopProceedsPreservePosition() public {
+        vault.withdrawRisk(2e8 - 1);
+        feed.pushPrice(1);
+        vm.startPrank(executor);
+        vault.executeStopLoss(1, 0, 1);
+        vault.executeTakeProfit(1, 0, 2);
+        vault.executeStopLoss(1, 1, 1);
+        vm.stopPrank();
+        assertEq(vault.lastStopLossId(), 0);
+        assertEq(vault.lastTakeProfitId(), 0);
+        assertEq(vault.safeBalance(), 100e8);
+        vault.withdrawRisk(1);
+        assertEq(vault.riskBalance(), 0);
     }
 
     // ---- M9: fuzz — a take-profit can never sell more than the position ----

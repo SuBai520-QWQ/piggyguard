@@ -19,7 +19,7 @@ interface ICallbackProxy {
 /// @title PiggyGuard deploy script (stage 3 — testnets only).
 /// @notice Deploy order follows plan §2.2: feed + vault (Base Sepolia) ->
 ///         reactive (Lasna, payable 0.1 lREACT) -> callback (Base Sepolia)
-///         -> setCallback backfill + vault.setExecutor wiring.
+///         -> vault executor, result subscriptions and callback wiring.
 ///         Four steps, each on a specific chain — a script may only talk to
 ///         contracts that live on the chain its --rpc-url points at:
 ///           Step 1 (Base Sepolia): `forge script script/Deploy.s.sol:DeployBase
@@ -40,8 +40,8 @@ interface ICallbackProxy {
 ///         expected reactions × per-reaction cost and re-check `debt`
 ///         before demo day, see README "Reserves"), CALLBACK_RESERVE
 ///         (default 0.05 ether, in wei — the Base Sepolia reserve
-///         WireUpBase deposits to the callback proxy for the callback
-///         contract; 0 skips the deposit).
+///         WireUpBase tops up to this reserve at the callback proxy;
+///         0 skips the deposit; outstanding debt must be settled separately).
 ///         After deployment: fund the reactive contract's SYSTEM reserves with
 ///         `depositTo` (lREACT) and the callback contract's proxy reserves
 ///         (Base Sepolia ETH) — see README "Reserves" — or the loop silently
@@ -49,16 +49,18 @@ interface ICallbackProxy {
 ///         deposit itself.
 contract DeployBase is Script {
     function run() external {
+        require(block.chainid == 84532, "Base Sepolia only");
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         uint256 initialPrice = vm.envOr("INITIAL_PRICE", uint256(100_00000000));
         uint256 dcaAmount = vm.envOr("DCA_AMOUNT", uint256(10_00000000));
 
         // Prices are 8-decimal fixed point, not dollars: a bare `100` here
-        // would mean $0.000001 and silently disable every trigger.
+        // would mean $0.000001 instead of $100.
         require(
             initialPrice >= 1e8,
             "INITIAL_PRICE must be >= 1e8 (8-decimal fixed point: 1e8 == $1.00)"
         );
+        require(dcaAmount != 0, "DCA_AMOUNT is zero");
 
         vm.startBroadcast(deployerKey);
         MockPriceFeed feed = new MockPriceFeed(initialPrice);
@@ -80,6 +82,7 @@ contract DeployReactive is Script {
         0xb49937fb8970e19fd46d48f7e3fb00d659deac0347f79cd7cb542f0fc1503c70;
 
     function run() external {
+        require(block.chainid == 5318007, "Lasna only");
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         address priceFeed = vm.envAddress("PRICE_FEED");
         uint256 stopLoss = vm.envOr("STOP_LOSS", uint256(90_00000000));
@@ -116,6 +119,7 @@ contract WireUpBase is Script {
     ///         contract: on this chain that address has no code, so a call to
     ///         it would revert the whole broadcast (review C1).
     function run() external {
+        require(block.chainid == 84532, "Base Sepolia only");
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         address proxy = vm.envAddress("BASE_SEPOLIA_CALLBACK_PROXY");
         address reactive = vm.envAddress("REACTIVE");
@@ -134,49 +138,66 @@ contract WireUpBase is Script {
             proxy.code.length > 0,
             "BASE_SEPOLIA_CALLBACK_PROXY has no code on this chain"
         );
+        PiggyVault vault = PiggyVault(vaultAddr);
+        require(vault.owner() == vm.addr(deployerKey), "not the vault owner");
+        PiggyGuardCallback callback = PiggyGuardCallback(payable(vault.executor()));
 
-        vm.startBroadcast(deployerKey);
-        PiggyGuardCallback callback =
-            new PiggyGuardCallback(IPayable(payable(proxy)), reactive, vaultAddr);
-        PiggyVault(vaultAddr).setExecutor(address(callback));
+        if (address(callback) == address(0)) {
+            vm.broadcast(deployerKey);
+            callback = new PiggyGuardCallback(IPayable(payable(proxy)), reactive, vaultAddr);
+            vm.broadcast(deployerKey);
+            vault.setExecutor(address(callback));
+        } else {
+            require(address(callback.vault()) == vaultAddr && callback._CALLBACK_SENDER() == reactive
+                && address(callback._SERVICE_PROVIDER()) == proxy, "existing executor wiring differs");
+        }
         // The callback proxy bills delivery to the callback contract, so the
         // callback needs a reserve before the first callback lands (plan R4).
         // Without it the loop stops silently on the first delivery.
+        uint256 deposited;
         if (callbackReserve > 0) {
-            (bool ok,) = proxy.call{ value: callbackReserve }(
-                abi.encodeCall(ICallbackProxy.depositTo, (address(callback)))
-            );
-            require(ok, "callback proxy depositTo failed");
+            require(callback.proxyDebt() == 0, "settle callback debt before wiring");
+            uint256 credit = callback.proxyReserves();
+            if (callbackReserve > credit) {
+                deposited = callbackReserve - credit;
+                vm.broadcast(deployerKey);
+                ICallbackProxy(proxy).depositTo{ value: deposited }(address(callback));
+                require(callback.proxyReserves() == callbackReserve, "callback reserve not credited");
+            }
         }
-        vm.stopBroadcast();
-
         console.log("PiggyGuardCallback (Base Sepolia):", address(callback));
         console.log("vault.executor =", address(callback));
         if (callbackReserve > 0) {
-            console.log("callback proxy reserve deposited (wei):", callbackReserve);
+            console.log("callback proxy reserve deposited (wei):", deposited);
         } else {
-            console.log("CALLBACK_RESERVE is 0: callback proxy left unfunded");
+            console.log("CALLBACK_RESERVE is 0: existing reserve unchanged");
         }
         console.log("NEXT (Lasna): WireUpReactive with CALLBACK=%s", address(callback));
     }
 }
 
 contract WireUpReactive is Script {
-    /// @notice Lasna only. Backfills the callback address on the reactive
-    ///         contract (deploy order: reactive first, callback second).
+    /// @notice Lasna only. Backfills the callback and vault addresses on the
+    ///         reactive contract and enables the vault-result subscriptions.
     function run() external {
+        require(block.chainid == 5318007, "Lasna only");
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         address reactive = vm.envAddress("REACTIVE");
         address callbackAddr = vm.envAddress("CALLBACK");
+        address vaultAddr = vm.envAddress("VAULT");
         // Fail fast on a mistyped REACTIVE (review M7): unlike in WireUpBase,
         // the reactive contract DOES live on this chain (Lasna).
         require(reactive.code.length > 0, "REACTIVE has no code on this chain");
+        require(callbackAddr != address(0) && vaultAddr != address(0), "zero Base address");
+        PiggyGuardReactive guard = PiggyGuardReactive(payable(reactive));
 
         vm.startBroadcast(deployerKey);
-        PiggyGuardReactive(payable(reactive)).setCallback(callbackAddr);
+        guard.setVault(vaultAddr);
+        if (guard.callback() != callbackAddr) guard.setCallback(callbackAddr);
         vm.stopBroadcast();
 
         console.log("PiggyGuardReactive (Lasna):", reactive);
         console.log("reactive.callback =", callbackAddr);
+        console.log("reactive.vault =", vaultAddr);
     }
 }
