@@ -6,8 +6,18 @@ You fund your own vault, set a stop-loss line, a take-profit line, and a DCA rhy
 
 Built for the [Reactive Omni Buildathon](https://dorahacks.io/hackathon/reactive-omni-buildathon/detail) (DoraHacks, Reactive Network), track **Set It and Forget It**. All testnets, zero real money.
 
-> Status: **stage 1 skeleton — contracts compile, local tests pass, not yet deployed.**
-> Deployment + full-loop evidence (origin tx → Lasna react() → callback tx) lands in stage 3.
+> Status: **v4 deployed and verified on testnets.** Audit fixes landed (H-01/H-02/M-01, see `AUDIT-REPORT.md`), forge tests **142/142 green**, stop-loss full loop proven on-chain (see Deployment below). Demo video (122s): https://github.com/SuBai520-QWQ/piggyguard/releases/download/demo-video/demo.mp4
+
+## Deployment (v4, current — v3 retired)
+
+| Contract | Chain | Address |
+|---|---|---|
+| MockPriceFeed | Base Sepolia | `0x5aF34e7A37fa311D2EeDc2aa3651fDA00a87B288` |
+| PiggyVault | Base Sepolia | `0x114a801cA42A3D85A4549eA3ee0ad0bD16E3E38c` |
+| PiggyGuardReactive | Lasna | `0xD37D2f682C51bDE05AA2bA6012e179C059A3a517` |
+| PiggyGuardCallback | Base Sepolia | `0x0991429e84cC87E549f80582c30b7B933abcDe7A` |
+
+Stop-loss full loop (Demo.s.sol, verified on-chain): fundRisk `0x8b5dafbc3c301c6c14537c240b687844d0ff9bbf21a9e9ca5af9d01ea63a74c1` → fundSafe `0xb716c51ed68d0dea2367123229a43d6e08601e0c80914e555c4388d773fe1622` → push price $85 `0x8db967221281c0a3460150c87199717097f72de70476606336f195514d88a055` → final state risk 0, safe $270 ($100 funded + 2.0 units sold @ $85 = $170), feed $85, reactive debt 0.
 
 ## How it works
 
